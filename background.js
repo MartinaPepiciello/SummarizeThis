@@ -1,0 +1,49 @@
+// Clicking the toolbar icon (or pressing the shortcut) opens a side panel for *that tab only* and asks it
+// to summarize the page. Each tab gets its own panel, so panels can be closed independently.
+// Nothing runs on pages until then.
+
+async function disableGlobalPanel() {
+  // No window-wide panel: panels are enabled per tab when you click the icon.
+  await chrome.sidePanel?.setOptions?.({ enabled: false }).catch(() => {});
+  await chrome.sidePanel?.setPanelBehavior?.({ openPanelOnActionClick: false }).catch(() => {});
+}
+chrome.runtime.onInstalled.addListener(() => {
+  disableGlobalPanel();
+  chrome.storage.local.remove('usage'); // leftover from the old built-in request counter
+});
+chrome.runtime.onStartup.addListener(disableGlobalPanel);
+
+chrome.action.onClicked.addListener((tab) => {
+  const request = { tabId: tab.id, windowId: tab.windowId, ts: Date.now() };
+
+  if (chrome.sidePanel?.open) {
+    // Both calls go out immediately (no await) so open() still counts as a response to the click.
+    chrome.sidePanel.setOptions({ tabId: tab.id, path: `sidepanel.html?tabId=${tab.id}`, enabled: true });
+    chrome.sidePanel.open({ tabId: tab.id }).catch((err) => {
+      console.warn('sidePanel.open failed, using a window instead', err);
+      openFallbackWindow(tab);
+    });
+  } else {
+    openFallbackWindow(tab);
+  }
+
+  // The tab's panel listens for this, both when it is already open and on startup.
+  chrome.storage.session.set({ request });
+});
+
+// Forget a closed tab's unfinished summaries (so nothing tries to resume them).
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  const all = await chrome.storage.session.get(null);
+  const stale = Object.keys(all).filter((k) => k.startsWith('job:') && all[k]?.tabId === tabId);
+  if (stale.length) await chrome.storage.session.remove(stale);
+});
+
+// If the browser doesn't support extension side panels, show the same UI in a small window.
+function openFallbackWindow(tab) {
+  chrome.windows.create({
+    url: chrome.runtime.getURL(`sidepanel.html?tabId=${tab.id}`),
+    type: 'popup',
+    width: 480,
+    height: 820,
+  });
+}
