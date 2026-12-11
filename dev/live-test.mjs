@@ -10,11 +10,15 @@
 //   node dev/live-test.mjs --show     # also print the full text each model wrote
 //   node dev/live-test.mjs --youtube "https://www.youtube.com/watch?v=..." --models a,b --show
 //                                     # real video: runs the extension's YouTube extractor, then summarizes
+//   node dev/live-test.mjs --long --auto [--fresh]
+//                                     # runs the real Automatic choice (backups, learning, background re-checks)
+//                                     # once, keeping the model records between runs in your temp folder
 
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { listModels, rankModels, streamGenerate, thinkingConfigFor } from '../lib/gemini.js';
+import { listModels, rankModels, streamGenerate, thinkingConfigFor, generate, probeModel, GeminiError } from '../lib/gemini.js';
+import { emptyStats, recordOutcome, planModels, backupAfterMs, pickProbes, raceModels, failureKind, describeModel } from '../lib/models.js';
 import { buildRequest } from '../lib/prompt.js';
 import { extractYouTubePage } from '../lib/extractors.js';
 
@@ -114,6 +118,49 @@ const req = page
   : { system: 'You summarize text accurately and concisely.', parts: [{ text: `Summarize in 3 bullet points:\n\n${PARAGRAPHS.join(' ')}` }], generationConfig: {} };
 const approx = Math.round((req.system.length + req.parts[0].text.length) / 4);
 console.log(`Test: ${LONG ? 'LONG' : 'short'} request, ~${approx.toLocaleString()} input tokens, ${models.length} models in parallel\n`);
+
+if (args.includes('--auto')) { await runAuto(); process.exit(0); }
+
+// The extension's Automatic flow, step by step, with the model records kept in a temp file.
+async function runAuto() {
+  const file = path.join(os.tmpdir(), 'summarize-this-model-stats.json');
+  let stats = !args.includes('--fresh') && fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : emptyStats();
+  const save = () => fs.writeFileSync(file, JSON.stringify(stats, null, 1));
+  const fail = (e) => (e instanceof GeminiError && e.retryable ? { type: 'fail', kind: failureKind(e), reason: e.timeout ? 'no answer' : `HTTP ${e.status}` } : null);
+  const order = planModels({ ranked, stats });
+  console.log('Plan: ' + order.slice(0, 5).map((o) => `${o.id} (${describeModel(stats, o.id)})`).join('; ') + '\n');
+  const t0 = Date.now();
+  const at = () => `[${((Date.now() - t0) / 1000).toFixed(1).padStart(5)}s]`;
+  let words = 0;
+  try {
+    const res = await raceModels({
+      order: order.map((o) => o.id),
+      backupAfter: (m) => backupAfterMs(stats, m),
+      isFatal: (e) => !(e instanceof GeminiError) || !e.retryable,
+      run: (model, signal, emit) => generate({ apiKey, model, req, signal, timeouts: { connect: 20000, firstText: 60000, stall: 60000 }, onText: emit }),
+      onEvent: (ev) => {
+        if (ev.type === 'text') { words += (ev.chunk.match(/\S+/g) || []).length; return; }
+        console.log(`${at()} ${ev.type.padEnd(6)} ${ev.model}${ev.ms != null ? ` after ${(ev.ms / 1000).toFixed(1)}s` : ''}${ev.error ? `: ${ev.error.message}` : ''}`);
+        if (ev.type === 'win') recordOutcome(stats, ev.model, { type: 'ok', replyMs: ev.ms });
+        if (ev.type === 'slow') recordOutcome(stats, ev.model, { type: 'slow', waitedMs: ev.ms });
+        if (ev.type === 'fail' && fail(ev.error)) recordOutcome(stats, ev.model, fail(ev.error));
+      },
+    });
+    console.log(`${at()} done   ${res.model}: ${words} words`);
+    const probes = pickProbes({ ranked, stats, usedModel: res.model });
+    console.log(`\nBackground re-checks: ${probes.join(', ') || '(none needed)'}`);
+    for (const r of await Promise.all(probes.map(async (m) => ({ m, ...(await probeModel(apiKey, m)) })))) {
+      const o = r.ok ? { type: 'ok', replyMs: r.replyMs, probe: true } : fail(r.error);
+      if (o) recordOutcome(stats, r.m, { ...o, probe: true });
+      console.log(`  ${r.m}: ${r.ok ? `answered in ${(r.replyMs / 1000).toFixed(1)}s` : r.error.message}`);
+    }
+  } catch (e) {
+    console.log(`${at()} ✗ ${e.message}`);
+  }
+  save();
+  const next = planModels({ ranked, stats });
+  console.log('\nNext time: ' + next.slice(0, 5).map((o) => `${o.id} (${describeModel(stats, o.id)})`).join('; '));
+}
 
 const results = await Promise.all(models.map((m) => testModel(apiKey, m, req)));
 console.log('model                          thinking   reply  thinks  writes   total  words  result');

@@ -1,0 +1,11 @@
+// Cloudflare settings: the phone app in public/ plus the page reader in src/worker.js, deployed together.
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "summarize-this",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-10-01",
+  // Files in ./public are served directly; /api/* goes to the worker.
+  "assets": { "directory": "./public", "binding": "ASSETS" },
+  // Secrets (set by "npm run setup", never stored here): ACCESS_CODE, GEMINI_API_KEY
+  "observability": { "enabled": true }
+}

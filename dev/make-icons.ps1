@@ -1,4 +1,8 @@
-param([string]$OutDir)
+# Draws the gradient clipboard icon.
+#   powershell -File dev/make-icons.ps1 -OutDir icons                                  (extension: 16-128)
+#   powershell -File dev/make-icons.ps1 -OutDir web/public/icons -Sizes 180,192,512     (web app)
+#   ... -Sizes 512 -Maskable -Prefix maskable   (Android home screen: full background, design in the safe zone)
+param([string]$OutDir, [int[]]$Sizes = @(16, 32, 48, 128), [switch]$Maskable, [string]$Prefix = 'icon')
 Add-Type -AssemblyName System.Drawing
 New-Item -ItemType Directory -Force $OutDir | Out-Null
 
@@ -21,7 +25,7 @@ $colors = @(
   [System.Drawing.Color]::FromArgb(255, 251, 146, 60)
 )
 
-foreach ($size in 16, 32, 48, 128) {
+foreach ($size in $Sizes) {
   $S = 8                      # draw 8x larger, then scale down smoothly
   $big = $size * $S
   $u = $big / 128.0           # design is laid out on a 128-unit grid
@@ -31,6 +35,12 @@ foreach ($size in 16, 32, 48, 128) {
   $g = [System.Drawing.Graphics]::FromImage($bmp)
   $g.SmoothingMode = 'AntiAlias'
   $g.Clear([System.Drawing.Color]::Transparent)
+  if ($Maskable) {
+    # Full-bleed light background; shrink the design into the middle 70% (Android crops the edges).
+    $g.Clear([System.Drawing.Color]::FromArgb(255, 246, 245, 255))
+    $g.TranslateTransform([single]($big * 0.15), [single]($big * 0.15))
+    $g.ScaleTransform([single]0.7, [single]0.7)
+  }
 
   # Board, with a diagonal multi-colour gradient
   $board = New-RoundRect (16 * $u) (18 * $u) (96 * $u) (106 * $u) (18 * $u)
@@ -73,7 +83,7 @@ foreach ($size in 16, 32, 48, 128) {
   $g2.Clear([System.Drawing.Color]::Transparent)
   $g2.DrawImage($bmp, 0, 0, $size, $size)
   $g2.Dispose(); $bmp.Dispose()
-  $out.Save((Join-Path $OutDir "icon$size.png"), [System.Drawing.Imaging.ImageFormat]::Png)
+  $out.Save((Join-Path $OutDir "$Prefix$size.png"), [System.Drawing.Imaging.ImageFormat]::Png)
   $out.Dispose()
 }
 

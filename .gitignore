@@ -6,3 +6,7 @@
 # Test output from the dev tools
 *.wav
 node_modules/
+
+# Local tool settings
+.claude/
+.wrangler/

@@ -1,16 +1,18 @@
 import { extractArticlePage, extractYouTubePage, seekVideoPage } from './lib/extractors.js';
-import { listModels, rankModels, streamGenerate, thinkingConfigFor, GeminiError } from './lib/gemini.js';
-import { buildRequest, countWords } from './lib/prompt.js';
+import { listModels, rankModels, generate, probeModel, GeminiError } from './lib/gemini.js';
+import { emptyStats, recordOutcome, planModels, backupAfterMs, pickProbes, raceModels, failureKind, describeModel } from './lib/models.js';
+import { buildRequest, countWords, DEFAULT_STYLE } from './lib/prompt.js';
 import { renderMarkdown } from './lib/markdown.js';
 import { GEMINI_VOICES, rankTtsModels, speechChunks, GeminiReader, BrowserReader } from './lib/tts.js';
 
 const $ = (id) => document.getElementById(id);
 const VERSION = chrome.runtime.getManifest().version;
 
-// How long to wait before giving up on a model and trying the next one.
-// Measured live (Dec 2026): healthy models start replying within ~2s even for a 30-minute video;
-// overloaded ones either refuse at once (HTTP 503) or stay silent for minutes.
-const TIMEOUTS = { connect: 20000, firstText: 120000, stall: 60000 };
+// When to give up on a model completely. A backup model starts much sooner than this (see lib/models.js),
+// so these only matter when every model is slow. Measured live (Dec 2026): healthy models start writing within
+// a few seconds; overloaded ones refuse at once (HTTP 503) or stay silent for minutes.
+const TIMEOUTS = { connect: 20000, firstText: 60000, stall: 60000 };
+const VIDEO_TIMEOUTS = { connect: 30000, firstText: 150000, stall: 60000 }; // Gemini watching a whole video
 const SLOW_HINT_AFTER = 10000;
 
 // When opened as a fallback window (no side panel support), the panel is tied to one tab.
@@ -49,8 +51,10 @@ function canRead(url) {
 }
 
 async function getSettings() {
-  const { apiKey = '', model = 'auto' } = await chrome.storage.local.get(['apiKey', 'model']);
-  return { apiKey: apiKey.trim(), model };
+  const { apiKey = '', model = 'auto', summaryStyle = '', includeComments = true } =
+    await chrome.storage.local.get(['apiKey', 'model', 'summaryStyle', 'includeComments']);
+  // summaryStyle is '' while the default instructions are in use.
+  return { apiKey: apiKey.trim(), model, summaryStyle, includeComments };
 }
 
 const fmtSecs = (ms) => {
@@ -243,114 +247,47 @@ async function rankedModels(apiKey, { refresh = false } = {}) {
   return list;
 }
 
-// Models that recently failed are tried last for a while, so a congested model only costs a wait once.
-async function getModelHealth() {
-  const { modelHealth = {} } = await chrome.storage.local.get('modelHealth');
-  const now = Date.now();
-  for (const k of Object.keys(modelHealth)) if (modelHealth[k].until < now) delete modelHealth[k];
-  return modelHealth;
+// What each model did recently (see lib/models.js). Kept per API key.
+async function loadStats(apiKey) {
+  const { modelStats } = await chrome.storage.local.get('modelStats');
+  return modelStats?.forKey === apiKey.slice(-6) ? modelStats : { ...emptyStats(), forKey: apiKey.slice(-6) };
 }
 
-async function recordModelResult(model, error) {
-  const health = await getModelHealth();
-  if (!error) {
-    delete health[model];
-  } else {
-    const raw = error.raw || '';
-    let ms = 0;
-    if (error.status === 404 || /limit:\s*0\b/.test(raw)) ms = 24 * 3600e3;           // not usable with this key
-    else if (error.status === 429) ms = /per.?day|PerDay/i.test(raw) ? 6 * 3600e3 : 60e3; // daily vs per-minute limit
-    else if (error.timeout || error.status >= 500) ms = 10 * 60e3;                       // overloaded
-    if (!ms) return;
-    health[model] = { until: Date.now() + ms, at: Date.now(), reason: error.message };
-  }
-  await chrome.storage.local.set({ modelHealth: health });
+// Read, update, write, one at a time: a race reports a winner and a loser at the same moment, and two
+// overlapping updates would otherwise lose one of them.
+let statsQueue = Promise.resolve();
+function noteOutcome(apiKey, model, outcome) {
+  statsQueue = statsQueue.then(async () => {
+    const stats = await loadStats(apiKey);
+    recordOutcome(stats, model, outcome);
+    await chrome.storage.local.set({ modelStats: stats });
+  }).catch((e) => console.warn('Could not save the model record', e));
+  return statsQueue;
 }
 
-// Fallback order: two strong Flash models, then alternate with lighter Flash-Lite ones. When the free tier
-// is congested the big models tend to fail together, while the Lite ones still answer within seconds.
-async function modelsToTry(settings, entry = null, n = 5) {
-  const all = (await rankedModels(settings.apiKey)).map((m) => m.id);
-  if (!all.length) throw new UserError('No suitable Gemini models are available for this API key.');
-  const health = await getModelHealth();
-  const ranked = all.filter((id) => !health[id]);
-  const benched = all.filter((id) => health[id]);
-
-  const flash = ranked.filter((id) => /flash/.test(id) && !/lite/.test(id));
-  const lite = ranked.filter((id) => /lite/.test(id));
-  const mixed = [...flash.slice(0, 2)];
-  for (let i = 0; i < ranked.length; i++) {
-    if (lite[i]) mixed.push(lite[i]);
-    if (flash[i + 2]) mixed.push(flash[i + 2]);
-  }
-  for (const id of ranked) if (!mixed.includes(id)) mixed.push(id);
-  mixed.push(...benched); // still worth a try if everything else fails
-
-  if (benched.length && entry) {
-    log(entry, 'Trying last (failed recently): ' + benched.map((id) =>
-      `${id} (${Math.round((Date.now() - health[id].at) / 60000)} min ago)`).join(', '));
-  }
-  // A model you picked goes first, unless it failed in the last few minutes; then it is tried right after
-  // the first healthy fallback, so an overloaded favourite doesn't cost a wait on every summary.
-  let order = mixed;
-  if (settings.model !== 'auto') {
-    const rest = mixed.filter((id) => id !== settings.model);
-    order = health[settings.model] ? [rest[0], settings.model, ...rest.slice(1)].filter(Boolean) : [settings.model, ...rest];
-    if (health[settings.model] && entry) log(entry, `Your chosen model ${settings.model} failed recently, so it goes second`);
-  }
-  return order.slice(0, n);
+function outcomeOfError(e) {
+  if (!(e instanceof GeminiError) || !e.retryable) return null; // not the model's fault (bad key, blocked content…)
+  return { type: 'fail', kind: failureKind(e), reason: e.timeout ? 'no answer' : e.status ? `HTTP ${e.status}` : 'error' };
 }
 
-/**
- * Runs one model, streaming text into onText. Handles the "this model doesn't accept the
- * thinking setting" case by retrying once without it.
- */
-async function runModel({ entry, apiKey, model, req, signal, onText, timeouts = TIMEOUTS }) {
-  const thinking = thinkingConfigFor(model);
-  const attempts = thinking ? [{ ...req.generationConfig, thinkingConfig: thinking }, req.generationConfig] : [req.generationConfig];
-  for (let i = 0; i < attempts.length; i++) {
-    const config = attempts[i];
-    const tag = config.thinkingConfig ? `, thinking: ${config.thinkingConfig.thinkingLevel || config.thinkingConfig.thinkingBudget + ' tokens'}` : '';
-    stage(entry, `Waiting for ${model} to answer`, {
-      slowHint: `Still no answer. If nothing arrives within ${timeouts.connect / 1000}s of sending, this model is skipped and the next one is tried.`,
-    });
-    log(entry, `Request: ~${req.approxTokens.toLocaleString()} input tokens${tag}`);
-    try {
-      for await (const chunk of streamGenerate({
-        apiKey, model, system: req.system, parts: req.parts, generationConfig: config, signal, timeouts,
-        onProgress: (ev) => {
-          if (ev.type === 'connected') {
-            log(entry, `Connected: HTTP ${ev.status} after ${(ev.ms / 1000).toFixed(1)}s`);
-            stage(entry, `${model} is reading`, {
-              slowHint: `Gemini accepted the request but hasn't started writing. Free-tier requests are sometimes slow or queued. After ${timeouts.firstText / 1000}s this model is skipped and the next one is tried.`,
-            });
-          } else if (ev.type === 'thinking') {
-            stage(entry, `${model} is thinking`, {
-              slowHint: `The model is reasoning before it writes. After ${timeouts.firstText / 1000}s in total without text, it is skipped.`,
-            });
-          } else if (ev.type === 'text') {
-            stage(entry, `${model} is writing`);
-          } else if (ev.type === 'done') {
-            const u = ev.usage || {};
-            log(entry, `Finished: reason ${ev.finish || 'none'}` +
-              (u.promptTokenCount ? `, ${u.promptTokenCount.toLocaleString()} input tokens` : '') +
-              (u.candidatesTokenCount ? `, ${u.candidatesTokenCount.toLocaleString()} output tokens` : '') +
-              (u.thoughtsTokenCount ? `, ${u.thoughtsTokenCount.toLocaleString()} thinking tokens` : ''));
-          }
-        },
-      })) {
-        onText(chunk);
-      }
-      return;
-    } catch (e) {
-      const thinkingRejected = e instanceof GeminiError && e.status === 400 && i === 0 && attempts.length > 1 && /think/i.test(e.raw);
-      if (thinkingRejected) {
-        log(entry, `${model} doesn't accept the thinking setting (${e.raw}); retrying without it`);
-        continue;
-      }
-      throw e;
-    }
-  }
+async function modelPlan(settings) {
+  const ranked = await rankedModels(settings.apiKey);
+  if (!ranked.length) throw new UserError('No suitable Gemini models are available for this API key.');
+  const stats = await loadStats(settings.apiKey);
+  return { ranked, stats, order: planModels({ ranked, stats, fixed: settings.model }) };
+}
+
+// After a summary: quietly re-check better models that are new, haven't been seen in a while, or were set
+// aside after failing, so a model that recovered moves back up. Never while you're waiting.
+async function recheckInBackground(apiKey, ranked, usedModel) {
+  const stats = await loadStats(apiKey);
+  const probes = pickProbes({ ranked, stats, usedModel });
+  await Promise.all(probes.map(async (model) => {
+    const r = await probeModel(apiKey, model);
+    const outcome = r.ok ? { type: 'ok', replyMs: r.replyMs, probe: true } : outcomeOfError(r.error);
+    if (outcome) await noteOutcome(apiKey, model, { ...outcome, probe: true });
+    console.info(`Background check of ${model}: ${r.ok ? `answered in ${(r.replyMs / 1000).toFixed(1)}s` : r.error.message}`);
+  }));
 }
 
 /* ------------------------------------------------------------------ */
@@ -415,8 +352,10 @@ async function summarize(tabId, { force = false, resumed = false } = {}) {
     if (page.notes?.length) log(entry, `Extraction notes: ${page.notes.join('; ')}`);
 
     // 2. Build the request
-    const req = buildRequest(page);
+    const req = buildRequest(page, { style: settings.summaryStyle, includeComments: settings.includeComments });
     if (!req) throw new UserError('Found almost no readable text on this page.');
+    log(entry, `Instructions: ${settings.summaryStyle ? `custom (${countWords(settings.summaryStyle)} words)` : 'default'}` +
+      ` · comments: ${settings.includeComments ? 'on' : 'off'}`);
     req.approxTokens = Math.round(
       (req.system.length + req.parts.reduce((n, p) => n + (p.text?.length || 0), 0)) / 4) +
       (req.usesVideo ? Math.round((page.durationSec || 0) * 100) : 0);
@@ -431,51 +370,72 @@ async function summarize(tabId, { force = false, resumed = false } = {}) {
       log(entry, 'Sending the video itself to Gemini (no transcript)');
     }
 
-    // 3. Ask Gemini, falling back to the next model on limits, outages or timeouts
+    // 3. Ask Gemini: the best model for you right now, with a backup if it's slow (see lib/models.js)
     stage(entry, 'Choosing a model');
-    const models = await modelsToTry(settings, entry);
-    log(entry, `Models to try, in order: ${models.join(', ')}`);
-    const failures = [];
-    let usedModel = null;
-    for (const model of models) {
-      entry.markdown = '';
-      try {
-        await runModel({
-          entry, apiKey: settings.apiKey, model, req, signal,
-          onText: (chunk) => { entry.markdown += chunk; scheduleRender(); },
-        });
-        usedModel = model;
-        recordModelResult(model, null);
-        break;
-      } catch (e) {
-        if (e instanceof GeminiError) recordModelResult(model, e);
-        if (e instanceof GeminiError && e.retryable && !entry.markdown) {
-          log(entry, `✗ ${e.message}${e.raw && !e.message.includes(e.raw) ? ` [Gemini: ${e.raw}]` : ''}`);
-          failures.push({ model, e });
-          continue;
-        }
-        throw e;
-      }
-    }
-    if (usedModel && /lite/.test(usedModel) && failures.some((f) => !/lite/.test(f.model))) {
-      entry.notice = (entry.notice ? entry.notice + ' ' : '') +
-        `The main Gemini models were busy, so the lighter ${usedModel} wrote this. It may be a little less ` +
-        'detailed; press ↻ later for a fuller summary.';
-    }
-    if (!usedModel) {
-      const allLimits = failures.every((f) => f.e.status === 429);
-      const overloaded = failures.every((f) => f.e.timeout || f.e.status === 503 || f.e.status === 500);
+    const { ranked, stats, order } = await modelPlan(settings);
+    log(entry, 'Model order: ' + order.slice(0, 4).map((o) => `${o.id} (${describeModel(stats, o.id)})`).join('; '));
+    const waiting = [];
+    const showWaiting = () => stage(entry, waiting.length > 1
+      ? `Waiting for ${waiting[0]}, with ${waiting[1]} as backup` : `Waiting for ${waiting[0]}`, {
+      slowHint: 'Free-tier models are sometimes slow or queued. If this one stays silent, another model is started ' +
+        'in parallel and whichever writes first is used.',
+    });
+    let result;
+    try {
+      result = await raceModels({
+        order: order.map((o) => o.id),
+        signal,
+        backupAfter: (model) => backupAfterMs(stats, model, { slowRequest: req.usesVideo }),
+        isFatal: (e) => !(e instanceof GeminiError) || !e.retryable,
+        run: (model, sig, emit) => generate({
+          apiKey: settings.apiKey, model, req, signal: sig,
+          timeouts: req.usesVideo ? VIDEO_TIMEOUTS : TIMEOUTS,
+          onText: emit,
+          onLog: (msg) => log(entry, `${model}: ${msg}`),
+        }),
+        onEvent: (ev) => {
+          if (ev.type === 'start' || ev.type === 'backup') {
+            if (ev.type === 'backup') log(entry, `${waiting[0]} hasn't started writing yet, so ${ev.model} is started as a backup`);
+            waiting.push(ev.model);
+            showWaiting();
+          } else if (ev.type === 'win') {
+            entry.markdown = '';
+            stage(entry, `${ev.model} is writing`);
+            noteOutcome(settings.apiKey, ev.model, { type: 'ok', replyMs: ev.ms });
+          } else if (ev.type === 'text') {
+            entry.markdown += ev.chunk;
+            scheduleRender();
+          } else if (ev.type === 'slow') {
+            log(entry, `${ev.model}: stopped (no text after ${(ev.ms / 1000).toFixed(1)}s, the backup was faster)`);
+            noteOutcome(settings.apiKey, ev.model, { type: 'slow', waitedMs: ev.ms });
+          } else if (ev.type === 'fail') {
+            const e = ev.error;
+            log(entry, `✗ ${ev.model}: ${e.message}${e.raw && !e.message.includes(e.raw) ? ` [Gemini: ${e.raw}]` : ''}`);
+            const outcome = outcomeOfError(e);
+            if (outcome) noteOutcome(settings.apiKey, ev.model, outcome);
+            waiting.splice(waiting.indexOf(ev.model), 1);
+            if (waiting.length) showWaiting();
+          }
+        },
+      });
+    } catch (e) {
+      if (!e.failures) throw e;
+      const failures = e.failures.map((f) => f.error);
+      const allLimits = failures.every((f) => f.status === 429);
+      const overloaded = failures.every((f) => f.timeout || f.status === 503 || f.status === 500);
       const err = new UserError(
         allLimits ? 'All available Gemini models hit their free-tier limits.'
           : overloaded ? `Google's free Gemini models are overloaded right now (${failures.length} models tried; they either said "high demand" or never answered).`
-            : `All ${failures.length} Gemini models failed. Last error: ${failures.at(-1)?.e.message}`);
+            : `All ${failures.length} Gemini models failed. Last error: ${failures.at(-1)?.message}`);
       err.help = allLimits
         ? 'Per-minute limits reset within a minute; daily limits reset at midnight Pacific time. Try again later.'
         : overloaded
-          ? 'This is on Google\'s side and usually passes within minutes to an hour. Press ↻ to try again later. You can also pick a specific (e.g. "Lite") model in Settings.'
+          ? "This is on Google's side and usually passes within minutes to an hour. Press ↻ to try again later."
           : 'Open the details below and copy them so the problem can be diagnosed.';
       throw err;
     }
+    const usedModel = result.model;
+    recheckInBackground(settings.apiKey, ranked, usedModel).catch((e) => console.warn('Background model check failed', e));
 
     entry.phase = 'done';
     entry.meta = {
@@ -537,19 +497,14 @@ async function resumeInterrupted() {
 /* Connection test (Settings → Test Gemini connection)                  */
 /* ------------------------------------------------------------------ */
 
-const TEST_TEXT = `In 1854, John Snow traced a cholera outbreak in London's Soho district to a single water pump on Broad Street.
-At the time, most doctors believed cholera spread through "miasma", or bad air. Snow mapped every death in the area
-and showed that they clustered around the pump, while workers at a nearby brewery, who drank beer instead of water,
-were largely spared. He persuaded local officials to remove the pump's handle, and new cases fell. His work is now
-seen as a founding moment of epidemiology, although germ theory was not widely accepted until decades later.`;
-
-async function runDiagnostics() {
+// Sends a tiny request to every model at once, records how each one did (so Automatic uses the result right
+// away), and prints a report. Also runs quietly after you save a new key, so the first summary starts informed.
+async function checkModels({ quiet = false } = {}) {
   const out = $('diag-out');
   const btn = $('btn-diagnose');
   const lines = [];
-  const print = (s) => { lines.push(s); out.textContent = lines.join('\n'); };
-  out.hidden = false;
-  $('btn-copy-diag').hidden = true;
+  const print = (s) => { lines.push(s); if (!quiet) out.textContent = lines.join('\n'); };
+  if (!quiet) { out.hidden = false; $('btn-copy-diag').hidden = true; }
   btn.disabled = true;
 
   const apiKey = ($('api-key').value || (await getSettings()).apiKey).trim();
@@ -558,40 +513,25 @@ async function runDiagnostics() {
   print(`API key: …${apiKey.slice(-4)} (${apiKey.length} characters)`);
 
   try {
-    let t = Date.now();
-    const list = await rankedModels(apiKey, { refresh: true });
-    print(`Model list: OK in ${((Date.now() - t) / 1000).toFixed(1)}s, ${list.length} usable models`);
-    print(`Ranked: ${list.slice(0, 6).map((m) => m.id).join(', ')}${list.length > 6 ? ', …' : ''}`);
-    const { model } = await getSettings();
-    print(`Model setting: ${model}`);
-
-    const req = {
-      system: 'You summarize text accurately and concisely.',
-      parts: [{ text: `Summarize this in 3 short bullet points:\n\n${TEST_TEXT}` }],
-      generationConfig: {},
-      approxTokens: 150,
-    };
-    const toTest = await modelsToTry({ apiKey, model }, null, 3);
-    for (const m of toTest) {
-      print('');
-      print(`Testing ${m}…`);
-      const entry = { log: [], startedAt: Date.now(), stage: null };
-      let text = '';
-      t = Date.now();
-      try {
-        await runModel({
-          entry, apiKey, model: m, req, signal: undefined,
-          timeouts: { connect: 30000, firstText: 60000, stall: 30000 },
-          onText: (c) => { text += c; },
-        });
-        for (const l of entry.log) print(`  [${(l.t / 1000).toFixed(1)}s] ${l.msg}`);
-        print(`  ✓ OK in ${((Date.now() - t) / 1000).toFixed(1)}s, ${countWords(text)} words: "${text.replace(/\s+/g, ' ').slice(0, 90)}…"`);
-      } catch (e) {
-        for (const l of entry.log) print(`  [${(l.t / 1000).toFixed(1)}s] ${l.msg}`);
-        print(`  ✗ FAILED after ${((Date.now() - t) / 1000).toFixed(1)}s: ${e.message}`);
-        if (e.raw && !e.message.includes(e.raw)) print(`    Gemini said: ${e.raw}`);
-      }
+    const ranked = await rankedModels(apiKey, { refresh: true });
+    const before = await loadStats(apiKey);
+    const toCheck = ranked.filter((r) => planModels({ ranked, stats: before }).find((p) => p.id === r.id)?.state !== 'unavailable').slice(0, 10);
+    print(`Checking ${toCheck.length} models at once (one tiny request each)…`);
+    const results = await Promise.all(toCheck.map(async (r) => ({ id: r.id, ...(await probeModel(apiKey, r.id)) })));
+    print('');
+    for (const r of results) {
+      const outcome = r.ok ? { type: 'ok', replyMs: r.replyMs, probe: true } : outcomeOfError(r.error);
+      if (outcome) await noteOutcome(apiKey, r.id, { ...outcome, probe: true });
+      print(r.ok
+        ? `✓ ${r.id.padEnd(30)} started writing in ${(r.replyMs / 1000).toFixed(1)}s`
+        : `✗ ${r.id.padEnd(30)} ${r.error.message}${r.error.raw && !r.error.message.includes(r.error.raw) ? ` [Gemini: ${r.error.raw.slice(0, 160)}]` : ''}`);
     }
+    const { model } = await getSettings();
+    const { stats, order } = await modelPlan({ apiKey, model });
+    print('');
+    print(`Model setting: ${model === 'auto' ? 'Automatic' : model}`);
+    print(`Next summary will use ${order[0].id}${order[1] ? `, with ${order[1].id} as backup if it's slow` : ''}.`);
+    print('Order: ' + order.slice(0, 6).map((o) => `${o.id} (${describeModel(stats, o.id)})`).join('; '));
   } catch (e) {
     print(`✗ ${e.message}`);
     if (e.raw && !e.message.includes(e.raw)) print(`  Gemini said: ${e.raw}`);
@@ -603,10 +543,13 @@ async function runDiagnostics() {
     print('--- Last summary attempt on the current tab ---');
     print(detailsReport(last));
   }
-  print('');
-  print('Done. Use "Copy report" and paste it where you need it (the report never contains your full API key).');
-  $('btn-copy-diag').hidden = false;
+  if (!quiet) {
+    print('');
+    print('Done. Use "Copy report" to share it (it never contains your full API key).');
+    $('btn-copy-diag').hidden = false;
+  }
   btn.disabled = false;
+  if (settingsOpen) updateModelHelp(await getSettings());
 }
 
 /* ------------------------------------------------------------------ */
@@ -641,14 +584,73 @@ async function handleRequest(req) {
 /* Settings                                                             */
 /* ------------------------------------------------------------------ */
 
+// The settings page has one Save button for everything. `savedForm` is what the form looked like when it was
+// last loaded or saved, so Save is only enabled when something changed (and Back can warn about losing edits).
+let savedForm = null;
+
+function formValues() {
+  return {
+    apiKey: $('api-key').value.trim(),
+    model: $('model').value || 'auto',
+    includeComments: $('include-comments').checked,
+    summaryStyle: $('summary-style').value.trim(),
+    readSource: $('read-source').value,
+    readVoice: $('read-voice').value,
+    readBrowserVoice: $('read-browser-voice').value,
+  };
+}
+
+const sameForm = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const isDirty = () => !!savedForm && !sameForm(formValues(), savedForm);
+
+function updateSettingsState() {
+  const style = $('summary-style').value.trim();
+  const isDefault = !style || style === DEFAULT_STYLE.trim();
+  $('style-badge').textContent = isDefault ? 'Default' : 'Custom';
+  $('style-badge').classList.toggle('custom', !isDefault);
+  $('btn-reset-style').disabled = isDefault;
+  const dirty = isDirty();
+  discardArmed = false;
+  $('btn-save').disabled = !dirty;
+  if (dirty) setSettingsMsg('Unsaved changes', '');
+  else if ($('settings-msg').textContent.startsWith('Unsaved changes')) setSettingsMsg('', '');
+}
+
+function setSettingsMsg(text, kind) {
+  const msg = $('settings-msg');
+  msg.textContent = text;
+  msg.className = `settings-msg ${kind || ''}`;
+}
+
 async function openSettings() {
   settingsOpen = true;
   const s = await getSettings();
   $('api-key').value = s.apiKey;
-  $('settings-msg').hidden = true;
+  $('include-comments').checked = s.includeComments;
+  $('summary-style').value = s.summaryStyle || DEFAULT_STYLE;
+  setSettingsMsg('', '');
+  savedForm = null;
   render();
-  fillVoiceSettings();
+  await fillVoiceSettings();
   await fillModelSelect(s, false);
+  savedForm = formValues();
+  updateSettingsState();
+}
+
+// Leaving settings with unsaved edits warns first; leaving again right after discards them.
+// (A confirm() dialog isn't reliable inside a side panel.) Returns false if we stayed.
+let discardArmed = false;
+function leaveSettings() {
+  if (settingsOpen && isDirty() && !discardArmed) {
+    discardArmed = true;
+    setSettingsMsg('Unsaved changes: click Save, or leave again to discard them.', 'bad');
+    return false;
+  }
+  settingsOpen = false;
+  savedForm = null;
+  discardArmed = false;
+  render();
+  return true;
 }
 
 /* ------------------------------------------------------------------ */
@@ -676,6 +678,8 @@ async function fillVoiceSettings() {
     bv.add(new Option('Default voice', ''));
     for (const voice of BrowserReader.voices()) bv.add(new Option(`${voice.name} (${voice.lang})`, voice.name));
     bv.value = v.readBrowserVoice;
+    // Voices arriving late isn't an edit by the user.
+    if (savedForm) { savedForm.readBrowserVoice = bv.value; updateSettingsState(); }
   };
   fill();
   speechSynthesis.onvoiceschanged = fill; // voices load asynchronously
@@ -686,17 +690,6 @@ function toggleVoiceOpts() {
   const gemini = $('read-source').value === 'gemini';
   $('read-gemini-opts').hidden = !gemini;
   $('read-browser-opts').hidden = gemini;
-}
-
-async function saveVoiceSettings() {
-  await chrome.storage.local.set({
-    readSource: $('read-source').value,
-    readVoice: $('read-voice').value,
-    readBrowserVoice: $('read-browser-voice').value,
-  });
-  const btn = $('btn-save-voice');
-  btn.textContent = 'Saved';
-  setTimeout(() => { btn.textContent = 'Save voice'; }, 1200);
 }
 
 function setReadUI({ label, active, stopVisible, status }) {
@@ -797,6 +790,19 @@ async function closePanel() {
   window.close(); // fallback window mode
 }
 
+// "Automatic currently picks X": what the next summary would use, from the model records.
+async function updateModelHelp(s) {
+  try {
+    const { stats, order } = await modelPlan({ ...s, model: 'auto' });
+    const first = order[0];
+    $('model-help').textContent = first.state === 'unknown'
+      ? `Automatic will start with ${first.id} and learn which models answer fastest for you.`
+      : `Automatic currently picks ${first.id} (${describeModel(stats, first.id)}).`;
+  } catch (e) {
+    $('model-help').textContent = `Couldn't load models: ${e.message}`;
+  }
+}
+
 async function fillModelSelect(s, refresh) {
   const select = $('model');
   select.length = 1; // keep "Automatic"
@@ -804,9 +810,7 @@ async function fillModelSelect(s, refresh) {
   try {
     const list = await rankedModels(s.apiKey, { refresh });
     for (const m of list) select.add(new Option(`${m.label} (${m.id})`, m.id));
-    $('model-help').textContent = list.length
-      ? `Automatic currently means ${list[0].id}. If it fails or hits the free limit, the next model is tried.`
-      : 'No suitable models found for this key.';
+    await updateModelHelp(s);
   } catch (e) {
     $('model-help').textContent = `Couldn't load models: ${e.message}`;
   }
@@ -817,28 +821,52 @@ async function fillModelSelect(s, refresh) {
 }
 
 async function saveSettings() {
-  const apiKey = $('api-key').value.trim();
-  const model = $('model').value || 'auto';
-  const msg = $('settings-msg');
-  msg.hidden = false;
-  msg.className = 'settings-msg';
-  msg.textContent = 'Checking key…';
-  if (!apiKey) {
-    await chrome.storage.local.set({ apiKey: '', model });
-    msg.textContent = 'Key removed.';
-    return;
+  const v = formValues();
+  const before = savedForm || {};
+  const keyChanged = v.apiKey !== before.apiKey;
+  $('btn-save').disabled = true;
+
+  // A new key is checked before anything is saved, so a typo doesn't replace a working key.
+  if (v.apiKey && keyChanged) {
+    setSettingsMsg('Checking key…', '');
+    try {
+      await rankedModels(v.apiKey, { refresh: true });
+    } catch (e) {
+      setSettingsMsg(e.message, 'bad');
+      $('btn-save').disabled = false;
+      return;
+    }
   }
-  try {
-    await rankedModels(apiKey, { refresh: true });
-  } catch (e) {
-    msg.className = 'settings-msg bad';
-    msg.textContent = e.message;
-    return;
+
+  // The default instructions are stored as '' so that future improvements to the default reach this user.
+  const style = !v.summaryStyle || v.summaryStyle === DEFAULT_STYLE.trim() ? '' : v.summaryStyle;
+  if (!style) $('summary-style').value = DEFAULT_STYLE; // an emptied box goes back to the default
+  await chrome.storage.local.set({
+    apiKey: v.apiKey,
+    model: v.model,
+    includeComments: v.includeComments,
+    summaryStyle: style,
+    readSource: v.readSource,
+    readVoice: v.readVoice,
+    readBrowserVoice: v.readBrowserVoice,
+  });
+  if (keyChanged) await fillModelSelect({ apiKey: v.apiKey, model: v.model }, false);
+  if (keyChanged && v.apiKey) {
+    checkModels({ quiet: true }).then(() => {
+      if ($('settings-msg').textContent.startsWith('Saved. The key works.')) setSettingsMsg('Saved. The key works.', 'ok');
+    });
   }
-  await chrome.storage.local.set({ apiKey, model });
-  await fillModelSelect({ apiKey, model }, false);
-  msg.className = 'settings-msg ok';
-  msg.textContent = 'Saved. The key works.';
+  savedForm = formValues();
+  updateSettingsState();
+
+  const summaryChanged = v.includeComments !== before.includeComments ||
+    (style || DEFAULT_STYLE.trim()) !== (before.summaryStyle || DEFAULT_STYLE.trim());
+  setSettingsMsg(
+    !v.apiKey ? 'Saved. Add an API key to start summarizing.'
+      : keyChanged ? 'Saved. The key works. Checking which models answer fastest…'
+      : summaryChanged ? 'Saved. Click ↻ to re-summarize a page with the new settings.'
+      : 'Saved.',
+    v.apiKey ? 'ok' : '');
 }
 
 /* ------------------------------------------------------------------ */
@@ -852,7 +880,7 @@ async function copyWithFeedback(button, text, label) {
   setTimeout(() => { button.textContent = label || old; }, 1200);
 }
 
-$('btn-run').onclick = () => { settingsOpen = false; summarize(view.tabId, { force: true }); };
+$('btn-run').onclick = () => { if (leaveSettings()) summarize(view.tabId, { force: true }); };
 $('btn-close').onclick = closePanel;
 $('btn-read').onclick = toggleReading;
 $('btn-read-stop').onclick = stopReading;
@@ -862,11 +890,16 @@ $('read-speed').onchange = () => {
   chrome.storage.local.set({ readSpeed: speed });
 };
 $('read-source').onchange = toggleVoiceOpts;
-$('btn-save-voice').onclick = saveVoiceSettings;
-$('btn-settings').onclick = () => (settingsOpen ? ((settingsOpen = false), render()) : openSettings());
-$('btn-cancel-settings').onclick = () => { settingsOpen = false; render(); };
+$('btn-settings').onclick = () => (settingsOpen ? leaveSettings() : openSettings());
+$('btn-cancel-settings').onclick = leaveSettings;
 $('btn-save').onclick = saveSettings;
-$('btn-diagnose').onclick = runDiagnostics;
+$('view-settings').addEventListener('input', updateSettingsState);
+$('view-settings').addEventListener('change', updateSettingsState);
+$('btn-reset-style').onclick = () => {
+  $('summary-style').value = DEFAULT_STYLE;
+  updateSettingsState();
+};
+$('btn-diagnose').onclick = () => checkModels();
 $('btn-copy-diag').onclick = () => copyWithFeedback($('btn-copy-diag'), $('diag-out').textContent, 'Copy report');
 $('btn-copy-details').onclick = () => {
   const entry = entries.get(view.key);

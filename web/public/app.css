@@ -1,0 +1,65 @@
+/* Phone layout on top of the extension's styles (lib/base.css, copied from sidepanel.css). */
+html { -webkit-text-size-adjust: 100%; }
+body { font-size: 15px; }
+main { max-width: 720px; margin: 0 auto; padding: 16px 16px calc(28px + env(safe-area-inset-bottom)); }
+.topbar { padding-top: calc(10px + env(safe-area-inset-top)); justify-content: space-between; }
+.topbar .actions { flex: none; }
+.brand {
+  display: flex; align-items: center; gap: 9px; border: 0; background: none; padding: 2px; cursor: pointer;
+  font: inherit; font-weight: 700; font-size: 15px; color: var(--fg);
+}
+.brand img { border-radius: 6px; }
+.icon-btn { width: 36px; height: 36px; padding: 7px; }
+
+.input-card {
+  border: 1px solid var(--line); border-radius: 14px; padding: 14px; margin-bottom: 18px;
+}
+.input-label { display: block; font-weight: 600; font-size: 13.5px; margin-bottom: 8px; }
+#input {
+  width: 100%; font: inherit; font-size: 16px; /* 16px stops iPhones zooming in */
+  padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line);
+  background: var(--bg); color: var(--fg); resize: vertical; min-height: 54px;
+}
+#input:focus { outline: 2px solid var(--accent-soft); border-color: var(--accent); }
+.input-card .row { margin-top: 10px; }
+.grow { flex: 1; }
+button.primary-btn { font-size: 15px; padding: 10px 16px; border-radius: 10px; }
+.secondary-btn {
+  font: inherit; font-size: 14px; font-weight: 600; padding: 9px 14px; border-radius: 10px; cursor: pointer;
+  border: 1px solid var(--line); background: var(--bg); color: var(--fg);
+}
+.secondary-btn:active, .primary-btn:active { transform: translateY(1px); }
+
+.history h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); margin: 0 0 6px; }
+.history ul { list-style: none; margin: 0; padding: 0; }
+.history li { border-bottom: 1px solid var(--line); }
+.history li button {
+  display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;
+  border: 0; background: none; color: var(--fg); font: inherit; padding: 11px 2px; cursor: pointer;
+}
+.history .h-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 14px; }
+.history .h-when { flex: none; font-size: 12px; color: var(--muted); }
+
+.summary-head { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+.source-title {
+  flex: 1; min-width: 0; font-weight: 600; font-size: 14px; color: var(--fg); text-decoration: none;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.summary { font-size: 15px; }
+.summary-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 16px; }
+.summary-actions button { flex: 1; }
+
+.settings input, .settings select, .settings textarea { font-size: 16px; }
+.settings .help code { font-size: 12px; word-break: break-all; }
+.save-bar { padding-bottom: calc(12px + env(safe-area-inset-bottom)); }
+
+/* Status: stage on one line, total time under it, Stop on the right */
+.status {
+  display: grid; grid-template-columns: auto 1fr auto; column-gap: 10px; row-gap: 1px; align-items: center;
+  padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px;
+}
+.status .spinner { grid-row: 1 / span 2; }
+#status-text { grid-column: 2; min-width: 0; color: var(--fg); }
+.status-total { grid-column: 2; }
+.status-total:empty { display: none; }
+#btn-stop { grid-column: 3; grid-row: 1 / span 2; font-size: 14px; padding: 6px 4px; }

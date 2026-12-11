@@ -1,0 +1,17 @@
+{
+  "name": "summarize-this-web",
+  "private": true,
+  "type": "module",
+  "description": "Summarize This as a phone web app, hosted on Cloudflare Workers",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "dev": "node scripts/build.mjs && wrangler dev",
+    "deploy": "node scripts/build.mjs && wrangler deploy"
+  },
+  "dependencies": {
+    "linkedom": "^0.18.12"
+  },
+  "devDependencies": {
+    "wrangler": "^4.152.0"
+  }
+}

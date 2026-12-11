@@ -9,7 +9,7 @@ async function disableGlobalPanel() {
 }
 chrome.runtime.onInstalled.addListener(() => {
   disableGlobalPanel();
-  chrome.storage.local.remove('usage'); // leftover from the old built-in request counter
+  chrome.storage.local.remove(['usage', 'modelHealth']); // leftovers from older versions
 });
 chrome.runtime.onStartup.addListener(disableGlobalPanel);
 

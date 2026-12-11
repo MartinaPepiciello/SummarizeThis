@@ -1,0 +1,5 @@
+node_modules/
+.wrangler/
+.dev.vars
+# Copied from ../lib and ../sidepanel.css by scripts/build.mjs
+public/lib/

@@ -70,69 +70,108 @@
     <section id="view-settings" class="settings" hidden>
       <h2>Settings</h2>
 
-      <label for="api-key">Gemini API key</label>
-      <div class="row">
-        <input id="api-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your key here">
-        <button id="btn-show-key" class="secondary" type="button">Show</button>
-      </div>
-      <p class="help">
-        Free from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a>:
-        sign in with a Google account, click <b>Create API key</b>, and paste it here.
-        It is stored only in this browser.
-      </p>
+      <!-- 1. Connection -->
+      <section class="card">
+        <h3>Gemini connection</h3>
+        <div class="field">
+          <label for="api-key">API key</label>
+          <div class="row">
+            <input id="api-key" type="password" autocomplete="off" spellcheck="false" placeholder="Paste your key here">
+            <button id="btn-show-key" class="secondary" type="button">Show</button>
+          </div>
+          <p class="help">
+            Free from <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Google AI Studio</a>:
+            sign in, click <b>Create API key</b>, and paste it here. No billing needed. Stored only in this browser.
+          </p>
+        </div>
+        <div class="field">
+          <label for="model">Model</label>
+          <select id="model">
+            <option value="auto">Automatic (recommended)</option>
+          </select>
+          <p class="help"><span id="model-help">Save a key to load the models available to you.</span></p>
+          <p class="help">Automatic uses the best model that has recently answered quickly for you. If it's slow, a
+            backup starts in parallel; models that fail are re-checked later in the background. A model you pick
+            yourself goes first, with the same backups.</p>
+        </div>
+      </section>
 
-      <label for="model">Model</label>
-      <select id="model">
-        <option value="auto">Automatic (best free Flash model)</option>
-      </select>
-      <p class="help" id="model-help">Save a key to load the models available to you.</p>
-      <p class="help">If the chosen model fails (overloaded, limit reached…), the extension falls back to the
-        automatic order. A model that just failed is tried later for a while.</p>
+      <!-- 2. Summaries -->
+      <section class="card">
+        <h3>Summaries</h3>
+        <div class="field">
+          <label class="check">
+            <input id="include-comments" type="checkbox">
+            <span>Summarize comments</span>
+          </label>
+          <p class="help">Adds a separate "What commenters say" section when a page's comments add something useful.
+            Discussion pages (Reddit, Hacker News, forums) always include their comments, since those are the content.</p>
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="summary-style">Summary instructions</label>
+            <span id="style-badge" class="pill">Default</span>
+          </div>
+          <textarea id="summary-style" rows="16" spellcheck="false"></textarea>
+          <p class="help">What Gemini is told about how to summarize the content. The target length, video
+            timestamps and comment handling are added automatically.</p>
+          <button id="btn-reset-style" class="small-btn" type="button">Reset to default</button>
+        </div>
+      </section>
 
-      <div class="row end">
-        <button id="btn-cancel-settings" class="secondary" type="button">Close</button>
-        <button id="btn-save" type="button">Save</button>
-      </div>
-      <p id="settings-msg" class="settings-msg" hidden></p>
+      <!-- 3. Read aloud -->
+      <section class="card">
+        <h3>Read aloud</h3>
+        <div class="field">
+          <label for="read-source">Voice</label>
+          <select id="read-source">
+            <option value="gemini">Natural voice (Gemini, free tier)</option>
+            <option value="browser">Built-in browser voice (unlimited, works offline)</option>
+          </select>
+          <div id="read-gemini-opts" class="row sub">
+            <select id="read-voice" title="Gemini voice"></select>
+          </div>
+          <div id="read-browser-opts" class="row sub" hidden>
+            <select id="read-browser-voice" title="Browser voice"></select>
+          </div>
+          <p class="help">Natural voices use a few free Gemini requests per summary. If they fail or hit the limit,
+            reading continues with the built-in voice. Change the speed next to the Read aloud button.</p>
+        </div>
+      </section>
 
-      <label for="read-source">Read-aloud voice</label>
-      <select id="read-source">
-        <option value="gemini">Natural voice (Gemini, free tier)</option>
-        <option value="browser">Built-in browser voice (unlimited, works offline)</option>
-      </select>
-      <div id="read-gemini-opts" class="row sub">
-        <select id="read-voice" title="Gemini voice"></select>
-      </div>
-      <div id="read-browser-opts" class="row sub" hidden>
-        <select id="read-browser-voice" title="Browser voice"></select>
-      </div>
-      <p class="help">Natural voices use Gemini's speech models (a few requests per summary). If they fail or hit the
-        free limit, reading continues with the built-in voice.</p>
-      <div class="row end">
-        <button id="btn-save-voice" type="button">Save voice</button>
-      </div>
+      <!-- 4. Usage -->
+      <section class="card">
+        <h3>Usage &amp; limits</h3>
+        <p class="help">Your free-tier limits and how much you've used, on Google's side. Daily limits reset at
+          midnight Pacific time.</p>
+        <ul class="links">
+          <li><a href="https://ai.dev/rate-limit" target="_blank" rel="noopener">Your limits and usage</a> (AI Studio)</li>
+          <li><a href="https://ai.google.dev/gemini-api/docs/rate-limits" target="_blank" rel="noopener">How the limits work</a></li>
+          <li><a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">Your API keys</a></li>
+        </ul>
+      </section>
 
-      <label>Usage &amp; limits</label>
-      <p class="help">
-        Check your free-tier limits and how much you've used on Google's side (daily limits reset at midnight
-        Pacific time):<br>
-        <a href="https://ai.dev/rate-limit" target="_blank" rel="noopener">AI Studio → Rate limits</a> ·
-        <a href="https://ai.google.dev/gemini-api/docs/rate-limits" target="_blank" rel="noopener">how limits work</a> ·
-        <a href="https://aistudio.google.com/apikey" target="_blank" rel="noopener">your API keys</a>
-      </p>
-
-      <label>Troubleshooting</label>
-      <button id="btn-diagnose" class="secondary" type="button">Test Gemini connection</button>
-      <p class="help">Sends a tiny test request to your top 3 models and reports how fast each one connects,
-        thinks and writes. Uses 3 of your free requests.</p>
-      <pre id="diag-out" class="log" hidden></pre>
-      <button id="btn-copy-diag" class="small-btn" type="button" hidden>Copy report</button>
+      <!-- 5. Troubleshooting -->
+      <section class="card">
+        <h3>Troubleshooting</h3>
+        <p class="help">Sends a tiny request to each model at once (about 10 free requests), shows which ones answer
+          and how fast, and updates Automatic's choice right away.</p>
+        <button id="btn-diagnose" class="secondary" type="button">Check all models now</button>
+        <pre id="diag-out" class="log" hidden></pre>
+        <button id="btn-copy-diag" class="small-btn" type="button" hidden>Copy report</button>
+      </section>
 
       <div class="fineprint">
         <p><b>Privacy:</b> the text of the page you summarize is sent to Google's Gemini API. On the free tier,
           Google may use it to improve its products, so avoid summarizing confidential pages.</p>
-        <p><b>Shortcut:</b> Alt+Shift+S summarizes the current page. Change it at
-          <code>brave://extensions/shortcuts</code>.</p>
+        <p><b>Shortcut:</b> Alt+Shift+S summarizes the current page. To change it, open your browser's extensions
+          page and choose <i>Keyboard shortcuts</i>.</p>
+      </div>
+
+      <div class="save-bar">
+        <span id="settings-msg" class="settings-msg"></span>
+        <button id="btn-cancel-settings" class="secondary" type="button">Back</button>
+        <button id="btn-save" type="button" disabled>Save</button>
       </div>
     </section>
   </main>
