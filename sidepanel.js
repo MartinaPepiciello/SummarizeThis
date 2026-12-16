@@ -394,12 +394,18 @@ async function summarize(tabId, { force = false, resumed = false } = {}) {
           onLog: (msg) => log(entry, `${model}: ${msg}`),
         }),
         onEvent: (ev) => {
-          if (ev.type === 'start' || ev.type === 'backup') {
+          if (ev.type === 'restart') {
+            waiting.push(ev.model);
+            stage(entry, `Starting over with ${ev.model}`, {
+              slowHint: 'The previous model broke off mid-answer, so its partial summary was discarded and another model is writing it from the start.',
+            });
+          } else if (ev.type === 'start' || ev.type === 'backup') {
             if (ev.type === 'backup') log(entry, `${waiting[0]} hasn't started writing yet, so ${ev.model} is started as a backup`);
             waiting.push(ev.model);
             showWaiting();
           } else if (ev.type === 'win') {
             entry.markdown = '';
+            waiting.length = 0;
             stage(entry, `${ev.model} is writing`);
             noteOutcome(settings.apiKey, ev.model, { type: 'ok', replyMs: ev.ms });
           } else if (ev.type === 'text') {
@@ -413,8 +419,16 @@ async function summarize(tabId, { force = false, resumed = false } = {}) {
             log(entry, `✗ ${ev.model}: ${e.message}${e.raw && !e.message.includes(e.raw) ? ` [Gemini: ${e.raw}]` : ''}`);
             const outcome = outcomeOfError(e);
             if (outcome) noteOutcome(settings.apiKey, ev.model, outcome);
-            waiting.splice(waiting.indexOf(ev.model), 1);
-            if (waiting.length) showWaiting();
+            if (ev.midAnswer) {
+              // Half a summary isn't useful: clear it, and the next model starts over.
+              entry.markdown = '';
+              log(entry, `${ev.model} broke off mid-answer, so its partial summary was discarded`);
+              scheduleRender();
+            } else {
+              const i = waiting.indexOf(ev.model);
+              if (i >= 0) waiting.splice(i, 1);
+              if (waiting.length) showWaiting();
+            }
           }
         },
       });

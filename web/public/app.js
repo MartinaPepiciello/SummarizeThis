@@ -94,6 +94,7 @@ function render() {
   $('view-home').hidden = view !== 'home';
   $('view-summary').hidden = view !== 'summary';
   $('view-settings').hidden = view !== 'settings';
+  $('btn-new').hidden = view === 'home';
   if (view === 'home') renderHome();
   if (view === 'summary') renderSummary();
 }
@@ -347,12 +348,18 @@ async function summarize(raw) {
           onText: emit, onLog: (msg) => log(e, `${model}: ${msg}`),
         }),
         onEvent: (ev) => {
-          if (ev.type === 'start' || ev.type === 'backup') {
+          if (ev.type === 'restart') {
+            waiting.push(ev.model);
+            stage(e, `Starting over with ${ev.model}`, {
+              slowHint: 'The previous model broke off mid-answer, so its partial summary was discarded and another model is writing it from the start.',
+            });
+          } else if (ev.type === 'start' || ev.type === 'backup') {
             if (ev.type === 'backup') log(e, `${waiting[0]} hasn't started writing yet, so ${ev.model} is started as a backup`);
             waiting.push(ev.model);
             showWaiting();
           } else if (ev.type === 'win') {
             e.markdown = '';
+            waiting.length = 0;
             stage(e, `${ev.model} is writing`);
             noteOutcome(settings.apiKey, ev.model, { type: 'ok', replyMs: ev.ms });
           } else if (ev.type === 'text') {
@@ -366,8 +373,16 @@ async function summarize(raw) {
             log(e, `✗ ${ev.model}: ${err.message}${err.raw && !err.message.includes(err.raw) ? ` [Gemini: ${err.raw}]` : ''}`);
             const outcome = outcomeOfError(err);
             if (outcome) noteOutcome(settings.apiKey, ev.model, outcome);
-            waiting.splice(waiting.indexOf(ev.model), 1);
-            if (waiting.length) showWaiting();
+            if (ev.midAnswer) {
+              // Half a summary isn't useful: clear it, and the next model starts over.
+              e.markdown = '';
+              log(e, `${ev.model} broke off mid-answer, so its partial summary was discarded`);
+              scheduleRender();
+            } else {
+              const i = waiting.indexOf(ev.model);
+              if (i >= 0) waiting.splice(i, 1);
+              if (waiting.length) showWaiting();
+            }
           }
         },
       });
@@ -679,6 +694,15 @@ $('btn-paste').onclick = async () => {
   }
 };
 $('btn-home').onclick = () => (settingsOpen ? leaveSettings('home') : (stopReading(), show('home')));
+// "New" (top bar) and "Summarize something else" (end of a summary): back to an empty box for the next link.
+function newSummary() {
+  if (settingsOpen && !leaveSettings('home')) return;
+  stopReading();
+  $('input').value = '';
+  show('home');
+}
+$('btn-new').onclick = newSummary;
+$('btn-new-bottom').onclick = newSummary;
 $('btn-settings').onclick = () => (settingsOpen ? leaveSettings() : openSettings());
 $('btn-cancel-settings').onclick = () => leaveSettings();
 $('btn-save').onclick = saveSettings;

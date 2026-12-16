@@ -45,6 +45,8 @@ without notice. Automatic learns this as you go, so you don't have to pick a mod
 - It starts with the best model that has **recently answered quickly** for your key.
 - If that model hasn't started writing after a few seconds, a **backup starts in parallel** (usually a fast
   Flash-Lite model), and whichever writes first is used. You never wait for a silent model to time out.
+- If a model **breaks off mid-answer** (for example "high demand"), its half-finished summary is thrown away and
+  the next model writes it from the start, so you never end up with an incomplete summary.
 - Models that fail are **set aside** for a while (longer each time; until the next day after a daily limit), and
   models that are gone are skipped for a week.
 - After a summary, it **quietly re-checks** a couple of better models with a tiny request, so it moves back to them
