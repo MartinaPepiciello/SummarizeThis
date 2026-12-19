@@ -9,8 +9,9 @@ There's also a [phone version](#on-your-phone) you can host for free on Cloudfla
 
 ## Install
 
-1. **Download**: click the green **Code** button above → **Download ZIP**, unzip it, and keep the folder somewhere
-   permanent (the browser runs the extension from it).
+1. **Download**: get `summarize-this-<version>.zip` from the
+   [latest release](https://github.com/MartinaPepiciello/SummarizeThis/releases/latest), unzip it, and keep the
+   folder somewhere permanent (the browser runs the extension from it).
 2. **Load it**: open your browser's extensions page (`chrome://extensions`, `edge://extensions`, `brave://extensions`…),
    turn on **Developer mode**, click **Load unpacked**, and pick the folder that contains `manifest.json`.
    Pin the clipboard icon from the puzzle-piece menu.
@@ -20,8 +21,9 @@ There's also a [phone version](#on-your-phone) you can host for free on Cloudfla
 
 ## Updating
 
-The panel tells you when a new version is out. To update, download the ZIP again and replace the files in the same
-folder (or run `git pull` there), then click the reload arrow on the extension's card on your extensions page.
+The panel tells you when a new version is out. To update, download the zip from the
+[latest release](https://github.com/MartinaPepiciello/SummarizeThis/releases/latest) and replace the files in the
+same folder (or run `git pull` there), then click the reload arrow on the extension's card on your extensions page.
 Don't remove the extension to update it: that deletes your saved key and history.
 
 ## How to use it
