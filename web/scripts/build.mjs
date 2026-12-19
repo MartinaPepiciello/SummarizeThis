@@ -7,7 +7,7 @@ const web = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const repo = path.dirname(web);
 const out = path.join(web, 'public', 'lib');
 fs.mkdirSync(out, { recursive: true });
-for (const f of ['gemini.js', 'models.js', 'prompt.js', 'markdown.js', 'tts.js']) {
+for (const f of ['gemini.js', 'models.js', 'prompt.js', 'markdown.js', 'tts.js', 'player.js']) {
   fs.copyFileSync(path.join(repo, 'lib', f), path.join(out, f));
 }
 fs.copyFileSync(path.join(repo, 'sidepanel.css'), path.join(out, 'base.css'));

@@ -1,8 +1,9 @@
 # Summarize This
 
 A free extension for **Chrome, Edge, Brave and other Chromium browsers** that writes a detailed, sectioned summary
-of the article or YouTube video you're on, using Google Gemini's free tier. Click its icon (or press **Alt+Shift+S**)
-and the summary opens in a side panel. It can also read the summary aloud.
+of the article, PDF or YouTube video you're on, using Google Gemini's free tier. Click its icon (or press
+**Alt+Shift+S**) and the summary opens in a side panel. It can also summarize selected text or a link without
+opening it, and read the summary aloud with music-player controls.
 
 There's also a [phone version](#on-your-phone) you can host for free on Cloudflare.
 
@@ -17,19 +18,29 @@ There's also a [phone version](#on-your-phone) you can host for free on Cloudfla
    you can't be charged.
 4. **Add the key**: click the icon on any page → **Open settings** → paste the key → **Save**. Then click **↻**.
 
-**To update**, replace the files in the same folder (or `git pull`) and click the reload arrow on the extension's
-card. Don't remove the extension to update it: that deletes your saved key.
+## Updating
+
+The panel tells you when a new version is out. To update, download the ZIP again and replace the files in the same
+folder (or run `git pull` there), then click the reload arrow on the extension's card on your extensions page.
+Don't remove the extension to update it: that deletes your saved key and history.
 
 ## How to use it
 
-- Click the icon on any article or YouTube video. **↻** summarizes again, **⧉** copies the summary as Markdown,
-  **⚙** opens settings, **✕** closes the panel.
+- Click the icon on any article, PDF or YouTube video. **↻** summarizes again, **⧉** copies the summary (it pastes
+  with its formatting into documents and email, and as Markdown into plain-text boxes), **⚙** opens settings,
+  **✕** closes the panel.
+- **Right-click** selected text → **Summarize selection**, or a link → **Summarize link** (the page is read in the
+  background, so you don't have to open it). This also helps on pages it can't read on its own.
+- **Make it shorter / More detail** under a summary writes it again at the other length.
 - On videos, timestamps in the headings jump the video to that point.
-- **Read aloud** uses natural Gemini voices (about 4 free requests per summary) or your browser's built-in voices,
-  at any speed. If the natural voices fail, reading continues with the built-in one.
+- **Read aloud** works like a music player: play/pause, back and forward 10 seconds, a bar you can drag, and any
+  speed. It uses natural Gemini voices (about 4 free requests per summary) or your browser's built-in voices; if the
+  natural voices fail, reading carries on from the same spot with the built-in one.
+- **Recent summaries** are listed when the panel has nothing to show; they're kept on your computer (the last 50).
 - Each tab has **its own panel**, so you can summarize several pages at once.
 - **Settings**:
   - **Model**: leave it on *Automatic* (see below).
+  - **Length**: *Detailed* (every key point, in sections) or *Brief* (just the main points).
   - **Summarize comments**: turns the separate comments section on or off. Discussion pages (Reddit, Hacker
     News, forums) always include their comments.
   - **Summary instructions**: the prompt that tells Gemini how to summarize. Edit it for shorter summaries,
@@ -61,20 +72,24 @@ straight away. If you pick a specific model instead, it's still backed up the sa
   their own "What commenters say" section only when they add something.
 - **YouTube**: reads the transcript, chapters, description and top comments. If a video has no transcript and is
   under 45 minutes, Gemini watches it directly.
-- **Length**: scales with the source (about 25–30% for short pieces, about 10% for long ones), covers every point
-  and skips filler. No TL;DR: it starts straight with the sections.
+- **PDFs** (up to 14 MB): the file goes to Gemini as it is, so it reads tables and figures too.
+- **Length**: *Detailed* scales with the source (about 25–30% for short pieces, about 10% for long ones), covers
+  every point and skips filler. *Brief* is about a third of that. No TL;DR: it starts straight with the sections.
+  Maths is written as plain text, never as LaTeX code.
 
 ## On your phone
 
 The `web/` folder is the same app for phones: paste or **share** a link (or some text) into it and get the same
-summaries, with your instructions, Automatic model choice, read aloud and a history of recent summaries. The phone
+summaries, with your instructions, Automatic model choice, PDFs, Brief/Detailed, read aloud (with lock-screen
+controls) and a history of recent summaries. The Back button moves between screens, and a summary that was cut off
+while the app was in the background starts again when you come back. The phone
 calls Gemini with your key, and a small Cloudflare worker reads pages and YouTube transcripts for it (phones can't
 read other websites directly). The worker only answers requests that carry a working Gemini key, which it checks
 with Google and never stores.
 
-**Using it**: open the app's address on your phone, tap ⚙, and paste your Gemini key (on the phone, open
-<https://aistudio.google.com/apikey> and copy it). Then add it to your home screen: on **Android**, Chrome menu →
-*Add to Home screen*, and it appears in the share menu of YouTube and other apps. On **iPhone**, Safari → Share →
+**Using it**: open the app's address on your phone. The first screen links to Google AI Studio for a free key;
+copy it there and paste it back in the app. Then install it: on **Android**, tap **Install** on the home screen (or
+Chrome menu → *Add to Home screen*), and it appears in the share menu of YouTube and other apps. On **iPhone**, Safari → Share →
 *Add to Home Screen*; the app's Settings explain a one-time Shortcut for sharing links into it.
 
 **Hosting your own copy** (needs [Node.js](https://nodejs.org) 18+ and a free
@@ -82,8 +97,8 @@ with Google and never stores.
 `npx wrangler login`, then `npm run deploy`. It prints the app's address (`https://summarize-this.<you>.workers.dev`).
 Run `npm run deploy` again after changing the code.
 
-Some sites turn away servers, so the app can't read them (Reddit, for example). For those, copy the text and paste
-it in instead.
+Some sites turn away servers or need a login, so the app can't read them (Reddit and X, for example). For those, tap
+**Paste the text instead**, copy the text in your browser, and paste it in.
 
 ## Troubleshooting
 
@@ -101,7 +116,8 @@ it in instead.
 
 - **Privacy**: the text of the page you summarize is sent to Google's Gemini API. On the free tier Google may use
   it to improve its products, so don't summarize confidential pages.
-- **Pages it can't read**: the browser's own pages, extension stores, and PDFs in the browser's PDF viewer.
+- **Pages it can't read**: the browser's own pages, extension stores, and local files. If a page gives almost no
+  text, select the text, right-click it, and choose **Summarize selection**.
 - YouTube changes its internals from time to time. If transcripts stop working, that's the part to fix
   (`lib/extractors.js`).
 
@@ -109,13 +125,15 @@ it in instead.
 
 | File | What it does |
 | --- | --- |
-| `manifest.json`, `background.js` | Extension definition; opens the side panel |
+| `manifest.json`, `background.js` | Extension definition; opens the side panel; right-click menu |
 | `sidepanel.html/.css/.js` | The panel UI and the summarize flow |
 | `lib/extractors.js` | Reads article text, comments and YouTube transcripts (in the page, or on the web app's worker) |
 | `lib/prompt.js` | The instructions given to Gemini: the editable default style plus fixed rules for comments, videos and discussions |
 | `lib/gemini.js` | Gemini API calls (streaming, model list, quick test requests) |
 | `lib/models.js` | Automatic model choice: per-model records, backups, rests after failures, background re-checks |
-| `lib/markdown.js`, `lib/tts.js` | Safe Markdown → HTML; read aloud |
+| `lib/markdown.js` | Safe Markdown → HTML, and copying with formatting |
+| `lib/tts.js`, `lib/player.js` | Read aloud (Gemini and built-in voices, as one seekable timeline) and the player controls |
+| `lib/pdf.js` | Downloads PDFs for Gemini |
 | `web/` | The phone app: `public/` (the app), `src/worker.js` (page reader), `scripts/build.mjs`. `npm run build` copies the shared `lib/` files into `public/lib/` |
 | `dev/live-test.mjs`, `dev/tts-test.mjs` | Terminal tools to test models live with your key |
 | `dev/make-icons.ps1` | Redraws the icons (`-OutDir icons`, or `-OutDir web/public/icons -Sizes 180,192,512`) |

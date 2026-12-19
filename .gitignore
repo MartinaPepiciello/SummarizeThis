@@ -10,3 +10,4 @@ node_modules/
 # Local tool settings
 .claude/
 .wrangler/
+dist/

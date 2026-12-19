@@ -9,12 +9,29 @@ async function disableGlobalPanel() {
 }
 chrome.runtime.onInstalled.addListener(() => {
   disableGlobalPanel();
+  // Right-click menu: summarize selected text, or a link without opening it.
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({ id: 'summarize-selection', title: 'Summarize selection', contexts: ['selection'] });
+    chrome.contextMenus.create({ id: 'summarize-link', title: 'Summarize link', contexts: ['link'] });
+  });
   chrome.storage.local.remove(['usage', 'modelHealth']); // leftovers from older versions
 });
 chrome.runtime.onStartup.addListener(disableGlobalPanel);
 
-chrome.action.onClicked.addListener((tab) => {
-  const request = { tabId: tab.id, windowId: tab.windowId, ts: Date.now() };
+chrome.action.onClicked.addListener((tab) => openPanel(tab));
+
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (!tab?.id || tab.id < 0) return;
+  if (info.menuItemId === 'summarize-selection' && info.selectionText) {
+    openPanel(tab, { type: 'selection', text: info.selectionText, url: tab.url, title: `Selection from: ${tab.title || tab.url}` });
+  } else if (info.menuItemId === 'summarize-link' && info.linkUrl) {
+    openPanel(tab, { type: 'link', url: info.linkUrl });
+  }
+});
+
+// source: what to summarize instead of the page (see summarize() in sidepanel.js)
+function openPanel(tab, source = null) {
+  const request = { tabId: tab.id, windowId: tab.windowId, ts: Date.now(), ...(source && { source }) };
 
   if (chrome.sidePanel?.open) {
     // Both calls go out immediately (no await) so open() still counts as a response to the click.
@@ -29,7 +46,7 @@ chrome.action.onClicked.addListener((tab) => {
 
   // The tab's panel listens for this, both when it is already open and on startup.
   chrome.storage.session.set({ request });
-});
+}
 
 // Forget a closed tab's unfinished summaries (so nothing tries to resume them).
 chrome.tabs.onRemoved.addListener(async (tabId) => {

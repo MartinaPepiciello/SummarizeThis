@@ -73,3 +73,23 @@ button.primary-btn { font-size: 15px; padding: 10px 16px; border-radius: 10px; }
 .new-btn[hidden] { display: none; }
 .new-btn svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 2.4; stroke-linecap: round; }
 .summary-actions .new-bottom { flex-basis: 100%; margin-top: 4px; padding: 13px 16px; font-size: 15px; }
+
+/* First run: get and paste a key without leaving home */
+.setup-card h2 { font-size: 18px; margin: 0 0 6px; }
+.setup-card p { margin: 0 0 10px; }
+.setup-card ol { margin: 0 0 12px; padding-left: 20px; }
+.setup-card li { margin-bottom: 12px; }
+.setup-card .row { display: flex; gap: 8px; margin-top: 8px; }
+.setup-card input { flex: 1; min-width: 0; font: inherit; padding: 10px; border-radius: 10px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); }
+.setup-get {
+  display: block; margin-top: 8px; padding: 10px 16px; border-radius: 10px; text-align: center; text-decoration: none;
+  font-weight: 600; font-size: 15px; background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent);
+}
+.primary-btn.full { width: 100%; }
+#setup-msg:empty { display: none; }
+#setup-msg.bad { color: var(--bad, #b42318); }
+
+/* Install suggestion */
+.install-card { display: flex; align-items: center; gap: 12px; margin: 14px 0 0; padding: 10px 12px; border-radius: 12px; background: var(--accent-soft); font-size: 13.5px; }
+.install-card[hidden] { display: none; }
+.install-card span { flex: 1; }

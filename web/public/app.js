@@ -5,8 +5,9 @@
 import { listModels, rankModels, generate, probeModel, GeminiError } from './lib/gemini.js';
 import { emptyStats, recordOutcome, planModels, backupAfterMs, pickProbes, raceModels, failureKind, describeModel } from './lib/models.js';
 import { buildRequest, countWords, DEFAULT_STYLE } from './lib/prompt.js';
-import { renderMarkdown } from './lib/markdown.js';
-import { GEMINI_VOICES, rankTtsModels, speechChunks, GeminiReader, BrowserReader } from './lib/tts.js';
+import { renderMarkdown, copySummary } from './lib/markdown.js';
+import { GEMINI_VOICES, rankTtsModels, BrowserReader } from './lib/tts.js';
+import { Player } from './lib/player.js';
 
 const $ = (id) => document.getElementById(id);
 const TIMEOUTS = { connect: 20000, firstText: 60000, stall: 60000 };
@@ -33,6 +34,7 @@ function getSettings() {
     apiKey: store.get('apiKey', ''),
     model: store.get('model', 'auto'),
     includeComments: store.get('includeComments', true),
+    summaryLength: store.get('summaryLength', 'detailed'),
     summaryStyle: store.get('summaryStyle', ''),
     readSource: store.get('readSource', 'gemini'),
     readVoice: store.get('readVoice', 'Kore'),
@@ -83,12 +85,37 @@ function scheduleRender() {
   requestAnimationFrame(() => { renderQueued = false; render(); });
 }
 
-function show(v) {
+// Screens are history entries, so the phone's Back button goes back a screen instead of leaving the app.
+// The stack is always home → summary → settings (at most); state.depth is the position in it.
+function show(v, { fromHistory = false } = {}) {
+  if (!fromHistory) {
+    const st = history.state || { view: 'home', depth: 0 };
+    if (v === 'home' && st.depth > 0) { history.go(-st.depth); return; } // popstate shows home
+    if (v === 'summary' && st.view === 'settings' && st.depth >= 2) { history.back(); return; }
+    if (v !== st.view) {
+      if (v === 'home') history.replaceState({ view: 'home', depth: 0 }, '');
+      else if (st.view === 'home' || (st.view === 'summary' && v === 'settings')) history.pushState({ view: v, depth: st.depth + 1 }, '');
+      else history.replaceState({ view: v, depth: st.depth }, '');
+    }
+  }
   view = v;
   settingsOpen = v === 'settings';
   window.scrollTo(0, 0);
   render();
 }
+
+addEventListener('popstate', (ev) => {
+  const target = ev.state?.view || 'home';
+  if (settingsOpen && target !== 'settings' && isDirty() && !discardArmed) {
+    // Unsaved settings: stay, and warn (going back again discards them).
+    history.pushState({ view: 'settings', depth: (ev.state?.depth || 0) + 1 }, '');
+    discardArmed = true;
+    setSettingsMsg('Unsaved changes: tap Save, or go back again to discard them.', 'bad');
+    return;
+  }
+  if (settingsOpen && target !== 'settings') { savedForm = null; discardArmed = false; }
+  show(target === 'summary' && !current ? 'home' : target, { fromHistory: true });
+});
 
 function render() {
   $('view-home').hidden = view !== 'home';
@@ -101,7 +128,8 @@ function render() {
 
 function renderHome() {
   const s = getSettings();
-  if (!s.apiKey && $('setup-needed').hidden) showNotice('To start, add your free Gemini API key in Settings (⚙).');
+  $('setup-card').hidden = !!s.apiKey;
+  $('install-card').hidden = !installEvent || !s.apiKey;
   const items = store.get('history', []);
   $('history').hidden = !items.length;
   const list = $('history-list');
@@ -112,7 +140,7 @@ function renderHome() {
     btn.type = 'button';
     const badge = document.createElement('span');
     badge.className = 'badge';
-    badge.textContent = item.kind === 'youtube' ? 'Video' : item.kind === 'text' ? 'Text' : 'Page';
+    badge.textContent = { youtube: 'Video', text: 'Text', pdf: 'PDF' }[item.kind] || 'Page';
     const title = document.createElement('span');
     title.className = 'h-title';
     title.textContent = item.title || item.url || 'Untitled';
@@ -120,7 +148,7 @@ function renderHome() {
     when.className = 'h-when';
     when.textContent = ago(item.at);
     btn.append(badge, title, when);
-    btn.onclick = () => { stopReading(); current = { ...item, phase: 'done', log: item.log || [] }; show('summary'); };
+    btn.onclick = () => { current = { ...item, phase: 'done', log: item.log || [] }; show('summary'); };
     li.append(btn);
     list.append(li);
   }
@@ -142,7 +170,7 @@ const fmtSecs = (ms) => {
 function renderSummary() {
   const e = current;
   if (!e) return show('home');
-  $('kind-badge').textContent = e.kind === 'youtube' ? 'Video' : e.kind === 'text' ? 'Text' : 'Page';
+  $('kind-badge').textContent = { youtube: 'Video', text: 'Text', pdf: 'PDF' }[e.kind] || 'Page';
   const link = $('source-link');
   link.textContent = e.title || e.url || 'Pasted text';
   if (e.url) link.href = e.url; else link.removeAttribute('href');
@@ -167,10 +195,15 @@ function renderSummary() {
 
   $('summary').innerHTML = e.markdown ? renderMarkdown(e.markdown, { timestamps: e.kind === 'youtube' }) : '';
   const done = e.phase === 'done' && !!e.markdown;
+  if (done) player.load({ key: e.id, markdown: e.markdown, title: e.title });
   $('reader').hidden = !done;
   $('summary-actions').hidden = working;
   $('btn-share').hidden = !done || !navigator.share;
   $('btn-copy').hidden = !done;
+  $('btn-length').hidden = !done;
+  $('btn-length').textContent = e.length === 'brief' ? 'More detail' : 'Make it shorter';
+  // A page the server couldn't read: the text can still be pasted in.
+  $('btn-paste-text').hidden = !(e.phase === 'error' && e.url && e.kind !== 'youtube' && !e.userStopped);
 
   const meta = $('meta');
   meta.hidden = !e.meta;
@@ -178,7 +211,7 @@ function renderSummary() {
     const m = e.meta;
     meta.textContent = [
       m.sourceWords ? `${m.usesVideo ? '≈' : ''}${m.sourceWords.toLocaleString()} words → ${m.summaryWords.toLocaleString()}` : '',
-      m.source, m.model, m.seconds ? `${m.seconds}s` : '',
+      m.length === 'brief' ? 'brief' : '', m.source, m.model, m.seconds ? `${m.seconds}s` : '',
     ].filter(Boolean).join(' · ');
   }
   $('details').hidden = !e.log?.length;
@@ -265,21 +298,23 @@ function parseInput(raw) {
   return text ? { text } : null;
 }
 
-async function summarize(raw) {
+// options: { length: 'brief' | 'detailed' (default: the setting), retried: true when retrying automatically }
+async function summarize(raw, { length = null, retried = false } = {}) {
   const input = parseInput(raw);
   if (!input) return;
   const settings = getSettings();
   if (!settings.apiKey) {
     // Come back to this link once the key is saved.
     pendingInput = raw;
-    await openSettings();
-    setSettingsMsg('Add your free Gemini API key to start.', 'bad');
-    $('api-key').focus();
+    $('input').value = raw;
+    show('home');
+    setupMsg('Add your free key first, then your link is summarized.', 'bad');
     return;
   }
   pendingInput = null;
+  showNotice('');
 
-  stopReading();
+  player.stop();
   controller?.abort();
   controller = new AbortController();
   const signal = controller.signal;
@@ -287,8 +322,10 @@ async function summarize(raw) {
     id: `${Date.now()}`, input: raw, url: input.url || '', title: input.url ? new URL(input.url).hostname : 'Pasted text',
     kind: input.url ? (/youtu\.?be/.test(input.url) ? 'youtube' : 'article') : 'text',
     phase: 'working', markdown: '', notice: '', error: '', errorHelp: '', meta: null, log: [], startedAt: Date.now(), stage: null,
+    length: length || settings.summaryLength, retried, wentHidden: document.hidden,
   };
   show('summary');
+  if (retried) log(e, 'Started again automatically: the last attempt failed while the app was in the background');
 
   try {
     // 1. Read the page (on the server), or take the pasted text
@@ -305,7 +342,9 @@ async function summarize(raw) {
     e.title = page.title || e.title;
     e.url = page.url || e.url;
     e.videoId = page.videoId;
-    if (page.kind === 'youtube') {
+    if (page.kind === 'pdf') {
+      log(e, `PDF: ${page.pages || '?'} pages, ${(page.pdfBase64.length * 0.75 / 1048576).toFixed(1)} MB`);
+    } else if (page.kind === 'youtube') {
       const words = page.transcript ? countWords(page.transcript.replace(/\[\d+(?::\d+)+\]/g, '')) : 0;
       log(e, `Video: "${page.title}" by ${page.channel || '?'}, ${fmtSecs((page.durationSec || 0) * 1000)}`);
       log(e, page.transcript ? `Transcript: via ${page.transcriptSource}, ${words.toLocaleString()} words` : 'Transcript: none found');
@@ -315,10 +354,14 @@ async function summarize(raw) {
     if (page.notes?.length) log(e, `Notes: ${page.notes.join('; ')}`);
 
     // 2. Build the request
-    const req = buildRequest(page, { style: settings.summaryStyle, includeComments: settings.includeComments });
-    if (!req) throw new UserError('Found almost no readable text there.' + (page.notes?.length ? ` (${page.notes[0]})` : ''));
-    req.approxTokens = Math.round((req.system.length + req.parts.reduce((n, p) => n + (p.text?.length || 0), 0)) / 4) +
-      (req.usesVideo ? Math.round((page.durationSec || 0) * 100) : 0);
+    const req = buildRequest(page, { style: settings.summaryStyle, includeComments: settings.includeComments, length: e.length });
+    if (!req) {
+      const ue = new UserError("Couldn't get the text of this page." + (page.notes?.length ? ` (${page.notes[0]})` : ''));
+      ue.help = 'Open it in your browser, select and copy the text, then tap "Paste the text instead".';
+      ue.final = true; // retrying won't help
+      throw ue;
+    }
+    if (req.isPdf) log(e, 'Sending the PDF itself to Gemini');
     if (req.usesVideo && page.durationSec > 45 * 60) {
       throw new UserError("This video's transcript couldn't be read, and it's too long for Gemini to watch directly on the free tier.");
     }
@@ -326,7 +369,7 @@ async function summarize(raw) {
       e.notice = "The transcript couldn't be read, so Gemini is watching the video directly. This is slower and uses more of the free quota.";
       log(e, 'Sending the video itself to Gemini (no transcript)');
     }
-    log(e, `Instructions: ${settings.summaryStyle ? 'custom' : 'default'} · comments: ${settings.includeComments ? 'on' : 'off'}`);
+    log(e, `Instructions: ${settings.summaryStyle ? 'custom' : 'default'} · comments: ${settings.includeComments ? 'on' : 'off'} · length: ${req.length}`);
 
     // 3. Ask Gemini: best model right now, with a backup if it's slow
     stage(e, 'Choosing a model');
@@ -341,10 +384,10 @@ async function summarize(raw) {
       result = await raceModels({
         order: order.map((o) => o.id),
         signal,
-        backupAfter: (model) => backupAfterMs(stats, model, { slowRequest: req.usesVideo }),
+        backupAfter: (model) => backupAfterMs(stats, model, { slowRequest: req.slow }),
         isFatal: (err) => !(err instanceof GeminiError) || !err.retryable,
         run: (model, sig, emit) => generate({
-          apiKey: settings.apiKey, model, req, signal: sig, timeouts: req.usesVideo ? VIDEO_TIMEOUTS : TIMEOUTS,
+          apiKey: settings.apiKey, model, req, signal: sig, timeouts: req.slow ? VIDEO_TIMEOUTS : TIMEOUTS,
           onText: emit, onLog: (msg) => log(e, `${model}: ${msg}`),
         }),
         onEvent: (ev) => {
@@ -404,17 +447,26 @@ async function summarize(raw) {
     e.meta = {
       model: result.model,
       sourceWords: req.sourceWords,
-      usesVideo: req.usesVideo,
+      usesVideo: req.usesVideo || req.isPdf, // the source length is an estimate
+      length: req.length,
       summaryWords: countWords(e.markdown),
       seconds: Math.round((Date.now() - e.startedAt) / 1000),
-      source: page.kind === 'youtube' ? (page.transcriptSource ? `from ${page.transcriptSource}` : 'from video') : '',
+      source: page.kind === 'pdf' ? `PDF, ${page.pages || '?'} pages`
+        : page.kind === 'youtube' ? (page.transcriptSource ? `from ${page.transcriptSource}` : 'from video') : '',
     };
     log(e, `✓ Done with ${result.model}: ${e.meta.summaryWords} words`);
     saveToHistory(e);
   } catch (err) {
     e.phase = 'error';
-    if (err.name === 'AbortError') {
+    if (e.userStopped) {
       e.error = e.markdown ? 'Stopped. The summary below is incomplete.' : 'Stopped.';
+    } else if (e.wentHidden && !e.retried && current === e && !err.final) {
+      // Phones often cut connections of apps in the background: start again when you come back.
+      e.error = 'The connection was interrupted while the app was in the background.';
+      e.errorHelp = document.hidden ? 'It starts again automatically when you come back to the app.' : '';
+      e.retryWhenVisible = true;
+      log(e, `✗ ${err.message} (while in the background)`);
+      if (!document.hidden) { e.retryWhenVisible = false; setTimeout(() => current === e && summarize(e.input, { length: e.length, retried: true }), 300); }
     } else {
       e.error = (err instanceof UserError || err instanceof GeminiError) ? err.message : `Unexpected error: ${err.message}`;
       if (e.markdown) e.error += ' The summary below is incomplete.';
@@ -427,7 +479,7 @@ async function summarize(raw) {
 }
 
 function saveToHistory(e) {
-  const item = { id: e.id, input: e.input, url: e.url, title: e.title, kind: e.kind, videoId: e.videoId, markdown: e.markdown, meta: e.meta, at: Date.now() };
+  const item = { id: e.id, input: e.input, url: e.url, title: e.title, kind: e.kind, videoId: e.videoId, markdown: e.markdown, meta: e.meta, length: e.length, at: Date.now() };
   const items = store.get('history', []).filter((h) => !(h.url && h.url === item.url) && h.id !== item.id);
   items.unshift(item);
   try { store.set('history', items.slice(0, HISTORY_SIZE)); } catch { store.set('history', items.slice(0, 5)); }
@@ -437,69 +489,23 @@ function saveToHistory(e) {
 /* Read aloud                                                           */
 /* ------------------------------------------------------------------ */
 
-let reader = null;
-
-function setReadUI({ label, active, stopVisible, status }) {
-  $('btn-read-label').textContent = label;
-  $('btn-read').classList.toggle('active', !!active);
-  $('btn-read-stop').hidden = !stopVisible;
-  $('read-status').textContent = status || '';
-}
-
-function stopReading() {
-  reader?.stop();
-  reader = null;
-  setReadUI({ label: 'Read aloud', active: false, stopVisible: false, status: '' });
-}
-
-async function startReading() {
-  if (!current?.markdown) return;
-  const chunks = speechChunks(current.markdown);
-  if (!chunks.length) return;
-  const s = getSettings();
-  const speed = Number($('read-speed').value) || 1;
-  let thisReader;
-  const onState = (st) => {
-    if (reader !== thisReader) return;
-    const part = st.total > 1 && st.index != null ? ` (part ${st.index + 1} of ${st.total})` : '';
-    if (st.status === 'preparing') setReadUI({ label: 'Preparing…', active: true, stopVisible: true, status: `Making audio with ${st.model}${part}…` });
-    else if (st.status === 'playing') setReadUI({ label: 'Pause', active: true, stopVisible: true, status: `Reading with ${st.model || 'voice'}${part}` });
-    else if (st.status === 'paused') setReadUI({ label: 'Resume', active: false, stopVisible: true, status: 'Paused' });
-    else if (st.status === 'done') stopReading();
-    else if (st.status === 'error') {
-      if (thisReader instanceof GeminiReader) {
-        thisReader = reader = new BrowserReader({ voiceName: s.readBrowserVoice, speed, onState });
-        reader.start(chunks.slice(st.index || 0));
-        $('read-status').textContent = `Natural voice unavailable (${st.message}). Using the built-in voice.`;
-      } else {
-        setReadUI({ label: 'Read aloud', active: false, stopVisible: false, status: st.message });
-        reader = null;
-      }
-    }
-  };
-  if (s.readSource === 'gemini' && s.apiKey) {
-    let models = store.get('ttsModels', null);
-    models = models?.forKey === s.apiKey.slice(-6) && Date.now() - models.ts < 24 * 3600e3 ? models.list : null;
-    if (!models) {
-      try {
-        models = rankTtsModels(await listModels(s.apiKey));
-        store.set('ttsModels', { ts: Date.now(), forKey: s.apiKey.slice(-6), list: models });
-      } catch { models = []; }
-    }
-    thisReader = reader = models.length
-      ? new GeminiReader({ apiKey: s.apiKey, models, voice: s.readVoice, speed, onState })
-      : new BrowserReader({ voiceName: s.readBrowserVoice, speed, onState });
-  } else {
-    thisReader = reader = new BrowserReader({ voiceName: s.readBrowserVoice, speed, onState });
-  }
-  reader.start(chunks);
-}
-
-function toggleReading() {
-  if (!reader) startReading();
-  else if (reader.paused) reader.resume();
-  else reader.pause();
-}
+// Plays the summary on screen; keeps playing if you go back to the list (use the lock-screen controls).
+const player = new Player($('reader'), {
+  settings: async () => {
+    const st = getSettings();
+    return { apiKey: st.apiKey, source: st.readSource, voice: st.readVoice, browserVoice: st.readBrowserVoice };
+  },
+  ttsModels: async (apiKey) => {
+    const c = store.get('ttsModels', null);
+    if (c?.forKey === apiKey.slice(-6) && Date.now() - c.ts < 24 * 3600e3) return c.list;
+    const list = rankTtsModels(await listModels(apiKey));
+    store.set('ttsModels', { ts: Date.now(), forKey: apiKey.slice(-6), list });
+    return list;
+  },
+  speed: getSettings().readSpeed,
+  onSpeed: (speed) => store.set('readSpeed', speed),
+  artwork: new URL('icons/icon192.png', location.href).href,
+});
 
 /* ------------------------------------------------------------------ */
 /* Settings (same layout and behaviour as the extension's)              */
@@ -513,6 +519,7 @@ function formValues() {
     apiKey: $('api-key').value.trim(),
     model: $('model').value || 'auto',
     includeComments: $('include-comments').checked,
+    summaryLength: $('summary-length').value,
     summaryStyle: $('summary-style').value.trim(),
     readSource: $('read-source').value,
     readVoice: $('read-voice').value,
@@ -593,6 +600,7 @@ async function openSettings() {
   const s = getSettings();
   $('api-key').value = s.apiKey;
   $('include-comments').checked = s.includeComments;
+  $('summary-length').value = s.summaryLength;
   $('summary-style').value = s.summaryStyle || DEFAULT_STYLE;
   $('shortcut-url').textContent = `${location.origin}/?url=`;
   $('app-version').textContent = `Version ${APP_VERSION}`;
@@ -693,11 +701,10 @@ $('btn-paste').onclick = async () => {
     showNotice("This browser didn't allow reading the clipboard: long-press the box and choose Paste.");
   }
 };
-$('btn-home').onclick = () => (settingsOpen ? leaveSettings('home') : (stopReading(), show('home')));
+$('btn-home').onclick = () => (settingsOpen ? leaveSettings('home') : show('home'));
 // "New" (top bar) and "Summarize something else" (end of a summary): back to an empty box for the next link.
 function newSummary() {
   if (settingsOpen && !leaveSettings('home')) return;
-  stopReading();
   $('input').value = '';
   show('home');
 }
@@ -717,19 +724,23 @@ $('btn-show-key').onclick = () => {
 };
 $('btn-diagnose').onclick = () => checkModels();
 $('btn-copy-diag').onclick = () => copyWithFeedback($('btn-copy-diag'), $('diag-out').textContent, 'Copy report');
-$('btn-stop').onclick = () => controller?.abort();
-$('btn-again').onclick = () => current && summarize(current.input || current.url);
-$('btn-copy').onclick = () => current && copyWithFeedback($('btn-copy'), current.markdown, 'Copy');
+$('btn-stop').onclick = () => { if (current) current.userStopped = true; controller?.abort(); };
+$('btn-again').onclick = () => current && summarize(current.input || current.url, { length: current.length });
+$('btn-length').onclick = () => current && summarize(current.input || current.url, { length: current.length === 'brief' ? 'detailed' : 'brief' });
+$('btn-paste-text').onclick = () => {
+  $('input').value = '';
+  show('home');
+  showNotice("Open the page in your browser, select its text and copy it, then paste it here.");
+  setTimeout(() => $('input').focus(), 250); // once the home screen is back
+};
+$('btn-copy').onclick = async () => {
+  if (!current?.markdown) return;
+  await copySummary(current);
+  $('btn-copy').textContent = 'Copied!';
+  setTimeout(() => { $('btn-copy').textContent = 'Copy'; }, 1200);
+};
 $('btn-share').onclick = () => current && navigator.share({ title: current.title, text: `${current.title}\n${current.url || ''}\n\n${current.markdown}` }).catch(() => {});
 $('btn-copy-details').onclick = () => current && copyWithFeedback($('btn-copy-details'), detailsReport(current), 'Copy details');
-$('btn-read').onclick = toggleReading;
-$('btn-read-stop').onclick = stopReading;
-$('read-speed').value = String(getSettings().readSpeed);
-$('read-speed').onchange = () => {
-  const speed = Number($('read-speed').value);
-  reader?.setSpeed(speed);
-  store.set('readSpeed', speed);
-};
 // Timestamps in video summaries open the video at that moment.
 $('summary').addEventListener('click', (ev) => {
   const a = ev.target.closest('a.ts');
@@ -738,11 +749,68 @@ $('summary').addEventListener('click', (ev) => {
   window.open(`https://www.youtube.com/watch?v=${current.videoId}&t=${a.dataset.t}s`, '_blank', 'noopener');
 });
 
+// First run: paste the key right on the home screen.
+function setupMsg(text, kind = '') {
+  $('setup-msg').textContent = text;
+  $('setup-msg').className = `help ${kind}`;
+}
+$('btn-setup-paste').onclick = async () => {
+  try { $('setup-key').value = (await navigator.clipboard.readText()).trim(); } catch { $('setup-key').focus(); }
+};
+$('btn-setup-save').onclick = async () => {
+  const key = $('setup-key').value.trim();
+  if (!key) { setupMsg('Paste your key first.', 'bad'); return; }
+  $('btn-setup-save').disabled = true;
+  setupMsg('Checking the key with Google…');
+  try {
+    await rankedModels(key, { refresh: true });
+  } catch (err) {
+    setupMsg(`That key didn't work: ${err.message}`, 'bad');
+    $('btn-setup-save').disabled = false;
+    return;
+  }
+  store.set('apiKey', key);
+  $('setup-key').value = '';
+  setupMsg('');
+  $('btn-setup-save').disabled = false;
+  checkModels({ quiet: true }); // learn which models answer fastest, in the background
+  if (pendingInput) summarize(pendingInput);
+  else { render(); showNotice('All set. Paste a link, or share one to this app from any other app.'); }
+};
+
+// Install button (Android Chrome offers it when the app can be installed).
+let installEvent = null;
+addEventListener('beforeinstallprompt', (ev) => {
+  ev.preventDefault();
+  installEvent = ev;
+  if (view === 'home') render();
+});
+$('btn-install').onclick = async () => {
+  if (!installEvent) return;
+  installEvent.prompt();
+  await installEvent.userChoice.catch(() => {});
+  installEvent = null;
+  render();
+};
+addEventListener('appinstalled', () => { installEvent = null; render(); });
+
+// A summary that failed while the app was in the background starts again when you come back.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    if (current?.phase === 'working') current.wentHidden = true;
+  } else if (current?.retryWhenVisible && current.phase === 'error') {
+    current.retryWhenVisible = false;
+    summarize(current.input, { length: current.length, retried: true });
+  }
+});
+
+history.replaceState({ view: 'home', depth: 0 }, '');
+
 // Start: anything shared into the app (?url= / ?text= from the share menu or a Shortcut).
 const params = new URLSearchParams(location.search);
 const shared = [params.get('url'), params.get('text'), params.get('title')].filter(Boolean).join(' ');
 if (shared) {
-  history.replaceState(null, '', '/');
+  history.replaceState({ view: 'home', depth: 0 }, '', '/');
   $('input').value = shared;
   summarize(shared);
 } else {

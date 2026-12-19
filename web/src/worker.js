@@ -9,6 +9,7 @@
 
 import { parseHTML } from 'linkedom';
 import { extractArticlePage, extractYouTubePage } from '../../lib/extractors.js';
+import { readPdf, looksLikePdfUrl, pdfInfo, toBase64, PdfError, MAX_PDF_BYTES } from '../../lib/pdf.js';
 
 const BROWSER_HEADERS = {
   'User-Agent': 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0 Mobile Safari/537.36',
@@ -153,6 +154,24 @@ async function readYouTube(videoId) {
   return page;
 }
 
+// The article text from schema.org data (JSON-LD), which many news sites and blogs include for search engines.
+function embeddedArticle(document) {
+  let best = '';
+  for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+    let data;
+    try { data = JSON.parse(script.textContent); } catch { continue; }
+    const stack = [data];
+    while (stack.length) {
+      const v = stack.pop();
+      if (!v || typeof v !== 'object') continue;
+      const body = typeof v.articleBody === 'string' ? v.articleBody : typeof v.text === 'string' ? v.text : '';
+      if (body.length > best.length) best = body;
+      for (const k in v) if (typeof v[k] === 'object') stack.push(v[k]);
+    }
+  }
+  return best.replace(/<[^>]+>/g, ' ').replace(/[ \t]+/g, ' ').trim();
+}
+
 // Hacker News turns away servers, but its threads are public through the HN search service (Algolia).
 async function readHackerNews(id) {
   const r = await fetch(`https://hn.algolia.com/api/v1/items/${encodeURIComponent(id)}`).catch(() => null);
@@ -220,6 +239,14 @@ async function readArticle(url) {
     const page = await readHackerNews(url.searchParams.get('id'));
     if (page) return page;
   }
+  if (looksLikePdfUrl(url.href)) {
+    try {
+      const pdf = await readPdf(url.href, { headers: BROWSER_HEADERS });
+      if (pdf) return pdf;
+    } catch (e) {
+      throw e instanceof PdfError ? fail(e.message, 502) : e;
+    }
+  }
   let res;
   try {
     res = await fetch(url.href, { headers: BROWSER_HEADERS, redirect: 'follow' });
@@ -232,7 +259,13 @@ async function readArticle(url) {
       : `${url.hostname} answered with an error (HTTP ${res.status}).`, 502);
   }
   const type = res.headers.get('content-type') || '';
-  if (/pdf/i.test(type)) throw fail("PDFs can't be read yet. Copy the text and paste it instead.");
+  if (/pdf/i.test(type)) {
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.length > MAX_PDF_BYTES) throw fail(`This PDF is ${(bytes.length / 1048576).toFixed(0)} MB; the free Gemini tier takes up to ${MAX_PDF_BYTES / 1048576} MB.`);
+    const info = pdfInfo(bytes);
+    const file = decodeURIComponent(new URL(res.url || url.href).pathname.split('/').pop() || 'document.pdf');
+    return { kind: 'pdf', url: res.url || url.href, title: info.title || file, pages: info.pages, pdfBase64: toBase64(bytes) };
+  }
   if (!/html|xml|text\/plain/i.test(type)) throw fail(`This link isn't a web page (${type.split(';')[0] || 'unknown type'}).`);
 
   const buf = await res.arrayBuffer();
@@ -245,10 +278,21 @@ async function readArticle(url) {
 
   const { document, window } = parseHTML(text);
   addInnerText(window);
-  // A browser's CSS hides menus and pop-ups; here they'd end up in the text, so drop them first.
-  for (const el of document.querySelectorAll(PAGE_CHROME)) el.remove();
+  // Some sites put the article's full text in data for search engines: keep it in case the page itself is empty.
+  const embedded = embeddedArticle(document);
+  // A browser's CSS hides menus and pop-ups; here they'd end up in the text, so drop them first. But never a block
+  // holding most of the page: some sites wrap everything in a hidden block that their JavaScript reveals.
+  const bodyLength = (document.body?.innerText || '').length; // visible text only (no script code)
+  for (const el of document.querySelectorAll(PAGE_CHROME)) {
+    if (el.isConnected && (el.innerText || '').length < bodyLength * 0.4) el.remove();
+  }
   const page = await withPageGlobals({ location: finalUrl, document }, () => extractArticlePage());
-  if ((page.mainText || '').split(/\s+/).length < 60) {
+  const words = (t) => (t || '').split(/\s+/).filter(Boolean).length;
+  if (words(page.mainText) < 150 && words(embedded) > words(page.mainText) * 2) {
+    page.mainText = embedded;
+    page.notes = ["the text came from the article data the site provides for search engines"];
+  }
+  if (words(page.mainText) < 60) {
     page.notes = ['very little text came through: the page may build its content with JavaScript or need a login'];
   }
   return page;
@@ -273,7 +317,7 @@ function addInnerText(window) {
       if (child.nodeType === 3) { out.push(child.data.replace(/\s+/g, ' ')); continue; }
       if (child.nodeType !== 1) continue;
       const tag = child.tagName.toUpperCase();
-      if (SKIP.has(tag) || child.hasAttribute('hidden') || child.getAttribute('aria-hidden') === 'true') continue;
+      if (SKIP.has(tag)) continue; // hidden blocks are dropped beforehand (see readArticle), except big wrappers
       if (tag === 'BR') { out.push('\n'); continue; }
       const block = BLOCK.has(tag);
       if (block) out.push('\n');

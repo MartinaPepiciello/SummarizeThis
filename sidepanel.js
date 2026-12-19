@@ -2,8 +2,10 @@ import { extractArticlePage, extractYouTubePage, seekVideoPage } from './lib/ext
 import { listModels, rankModels, generate, probeModel, GeminiError } from './lib/gemini.js';
 import { emptyStats, recordOutcome, planModels, backupAfterMs, pickProbes, raceModels, failureKind, describeModel } from './lib/models.js';
 import { buildRequest, countWords, DEFAULT_STYLE } from './lib/prompt.js';
-import { renderMarkdown } from './lib/markdown.js';
-import { GEMINI_VOICES, rankTtsModels, speechChunks, GeminiReader, BrowserReader } from './lib/tts.js';
+import { renderMarkdown, copySummary } from './lib/markdown.js';
+import { readPdf, looksLikePdfUrl, PdfError } from './lib/pdf.js';
+import { GEMINI_VOICES, rankTtsModels, BrowserReader } from './lib/tts.js';
+import { Player } from './lib/player.js';
 
 const $ = (id) => document.getElementById(id);
 const VERSION = chrome.runtime.getManifest().version;
@@ -21,6 +23,7 @@ const fixedTabId = Number(new URLSearchParams(location.search).get('tabId')) || 
 let myWindowId = null;
 let view = { tabId: null, url: '', key: '', title: '' }; // the tab the panel is showing
 let settingsOpen = false;
+let pinned = null; // { tabId, url, key, source }: a summary shown instead of the tab's page
 let lastRequestTs = 0;
 let lastDetailsState = '';
 const entries = new Map(); // key -> summary entry (in progress or finished)
@@ -39,6 +42,20 @@ function youTubeVideoId(url) {
   } catch { return null; }
 }
 
+// A short fingerprint of a selection, to key its summary.
+function hashText(text) {
+  let h = 5381;
+  for (let i = 0; i < text.length; i++) h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+  return (h >>> 0).toString(36);
+}
+
+// Which summary a request is for: the tab's page, a selection, or a link.
+function keyForSource(source, tabUrl) {
+  if (source?.type === 'selection') return `sel:${hashText(source.text)}`;
+  if (source?.type === 'link') return keyFor(source.url);
+  return keyFor(tabUrl);
+}
+
 function keyFor(url) {
   const id = youTubeVideoId(url);
   if (id) return `yt:${id}`;
@@ -51,10 +68,10 @@ function canRead(url) {
 }
 
 async function getSettings() {
-  const { apiKey = '', model = 'auto', summaryStyle = '', includeComments = true } =
-    await chrome.storage.local.get(['apiKey', 'model', 'summaryStyle', 'includeComments']);
+  const { apiKey = '', model = 'auto', summaryStyle = '', includeComments = true, summaryLength = 'detailed' } =
+    await chrome.storage.local.get(['apiKey', 'model', 'summaryStyle', 'includeComments', 'summaryLength']);
   // summaryStyle is '' while the default instructions are in use.
-  return { apiKey: apiKey.trim(), model, summaryStyle, includeComments };
+  return { apiKey: apiKey.trim(), model, summaryStyle, includeComments, summaryLength };
 }
 
 const fmtSecs = (ms) => {
@@ -121,11 +138,23 @@ async function render() {
   $('page-title').textContent = entry?.title || view.title || '';
   $('page-title').title = entry?.title || view.title || '';
   const badge = $('kind-badge');
-  badge.hidden = !view.url || !canRead(view.url);
-  badge.textContent = isYT ? 'Video' : 'Page';
+  badge.hidden = !entry && (!view.url || !canRead(view.url));
+  badge.textContent = view.key.startsWith('sel:') ? 'Selection' : isYT ? 'Video' : entry?.kind === 'pdf' ? 'PDF' : 'Page';
+
+  // Showing something other than this tab's page (a selection, a link, or one from Recent)
+  const pinnedBar = $('pinned-bar');
+  pinnedBar.hidden = !pinned;
+  if (pinned) {
+    const otherPage = entry?.url && keyFor(entry.url) !== keyFor(view.url) && !view.key.startsWith('sel:');
+    $('pinned-label').textContent = view.key.startsWith('sel:') ? 'Summary of the text you selected.' : 'Summary of a linked page.';
+    $('btn-open-pinned').hidden = !otherPage;
+  }
 
   const working = entry?.phase === 'working';
-  $('btn-run').disabled = working || !canRead(view.url);
+  $('btn-run').disabled = working || (!pinned && !canRead(view.url));
+  const done = entry?.phase === 'done' && !!entry.markdown;
+  $('after-actions').hidden = !done;
+  if (done) $('btn-length').textContent = entry.length === 'brief' ? 'More detail' : 'Make it shorter';
   $('btn-copy').disabled = !entry?.markdown || working;
 
   // Status line with timers
@@ -148,7 +177,8 @@ async function render() {
   $('error-help').hidden = !entry?.errorHelp;
 
   $('summary').innerHTML = entry?.markdown ? renderMarkdown(entry.markdown, { timestamps: isYT }) : '';
-  $('reader').hidden = !(entry?.phase === 'done' && entry.markdown) && !reader;
+  if (entry?.phase === 'done' && entry.markdown) player.load({ key: view.key, markdown: entry.markdown, title: entry.title });
+  $('reader').hidden = !(entry?.phase === 'done' && entry.markdown) && !player.active;
 
   // Details: open while working or after an error, closed after success (user can toggle).
   const details = $('details');
@@ -167,6 +197,7 @@ async function render() {
     const m = entry.meta;
     const parts = [];
     if (m.sourceWords) parts.push(`${m.usesVideo ? '≈' : ''}${m.sourceWords.toLocaleString()} words → ${m.summaryWords.toLocaleString()}`);
+    if (m.length === 'brief') parts.push('brief');
     if (m.source) parts.push(m.source);
     if (m.model) parts.push(m.model);
     if (m.seconds) parts.push(`${m.seconds}s`);
@@ -192,39 +223,71 @@ async function render() {
         <button class="primary-btn" id="empty-open-settings">Open settings</button>`;
       $('empty-open-settings').onclick = () => openSettings();
     } else if (!canRead(view.url)) {
-      empty.innerHTML = `<p>Extensions can't read this page (browser pages, the extension store, the built-in PDF viewer…).
-        Open an article or a YouTube video.</p>`;
+      empty.innerHTML = `<p>Extensions can't read this page (browser settings pages, the extension store, local
+        files…). Open an article, a PDF or a YouTube video.</p>`;
     } else {
-      empty.innerHTML = `<p>Summarize ${isYT ? 'this video' : 'this page'} with the
-        <b>↻</b> button above, the toolbar icon, or <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>.</p>
-        <button class="primary-btn" id="empty-run">Summarize ${isYT ? 'video' : 'page'}</button>`;
+      const what = isYT ? 'video' : looksLikePdfUrl(view.url) ? 'PDF' : 'page';
+      empty.innerHTML = `<p>Summarize this ${what} with the
+        <b>↻</b> button above, the toolbar icon, or <kbd>Alt</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>.
+        You can also select text or a link, right-click it, and choose <b>Summarize</b>.</p>
+        <button class="primary-btn" id="empty-run">Summarize ${what}</button>`;
       $('empty-run').onclick = () => summarize(view.tabId, { force: true });
     }
+    if (apiKey) empty.append(recentList());
+    const update = await updateNotice();
+    if (update) empty.append(update);
   } else {
     empty.hidden = true;
   }
 }
 
 /* ------------------------------------------------------------------ */
-/* Cache (survives closing/reopening the panel, cleared when the browser closes) */
+/* History: finished summaries, kept across browser restarts (the 50 most recent) */
 /* ------------------------------------------------------------------ */
 
 // One storage key per summary ("sum:<page>"), so panels finishing at the same time don't clash.
 async function loadCache() {
-  const all = await chrome.storage.session.get(null);
+  const all = await chrome.storage.local.get(null);
   for (const [k, v] of Object.entries(all)) if (k.startsWith('sum:')) entries.set(v.key, v);
 }
 
 async function saveToCache(entry) {
   const { controller, ...plain } = entry;
-  await chrome.storage.session.set({ [`sum:${entry.key}`]: { ...plain, savedAt: Date.now() } });
-  const all = await chrome.storage.session.get(null);
+  await chrome.storage.local.set({ [`sum:${entry.key}`]: { ...plain, savedAt: Date.now() } });
+  const all = await chrome.storage.local.get(null);
   const keys = Object.keys(all).filter((k) => k.startsWith('sum:')).sort((a, b) => all[b].savedAt - all[a].savedAt);
-  if (keys.length > 40) await chrome.storage.session.remove(keys.slice(40));
+  if (keys.length > 50) await chrome.storage.local.remove(keys.slice(50));
+}
+
+// The most recent summaries, shown under the Summarize button.
+function recentList() {
+  const box = document.createElement('div');
+  const recent = [...entries.values()]
+    .filter((e) => e.phase === 'done' && e.markdown && e.key !== view.key)
+    .sort((a, b) => (b.savedAt || 0) - (a.savedAt || 0))
+    .slice(0, 8);
+  if (!recent.length) return box;
+  box.className = 'recent';
+  box.innerHTML = '<h3>Recent summaries</h3><ul></ul>';
+  for (const e of recent) {
+    const li = document.createElement('li');
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'recent-item';
+    btn.textContent = e.title || e.url || 'Summary';
+    btn.title = e.url || '';
+    const when = document.createElement('span');
+    when.textContent = e.savedAt ? new Date(e.savedAt).toLocaleDateString(undefined, { month: 'short', day: 'numeric' }) : '';
+    btn.append(when);
+    btn.onclick = () => { pinned = { tabId: view.tabId, url: view.url, key: e.key }; syncToActiveTab(); };
+    li.append(btn);
+    box.querySelector('ul').append(li);
+  }
+  return box;
 }
 
 // Another tab's panel may finish a summary of the same page: show it here too.
-chrome.storage.session.onChanged.addListener((changes) => {
+chrome.storage.local.onChanged.addListener((changes) => {
   for (const [k, { newValue }] of Object.entries(changes)) {
     if (k.startsWith('sum:') && newValue && entries.get(newValue.key)?.phase !== 'working') {
       entries.set(newValue.key, newValue);
@@ -294,51 +357,57 @@ async function recheckInBackground(apiKey, ranked, usedModel) {
 /* Summarize                                                            */
 /* ------------------------------------------------------------------ */
 
-async function summarize(tabId, { force = false, resumed = false } = {}) {
+// source: what to summarize instead of the tab's page: { type: 'selection', text, title, url } or { type: 'link', url, title }
+// length: 'brief' | 'detailed' for this summary (default: the setting)
+async function summarize(tabId, { force = false, resumed = false, source = null, length = null } = {}) {
   let tab;
   try { tab = await chrome.tabs.get(tabId); } catch { return; }
-  const key = keyFor(tab.url);
+  const key = keyForSource(source, tab.url);
   const existing = entries.get(key);
+  if (source) showPinned(tab, key, source);
   if (existing?.phase === 'working') return;
   if (existing && existing.phase === 'done' && !force) return render();
 
   const settings = await getSettings();
   if (!settings.apiKey) { openSettings(); return; }
 
+  const url = source?.type === 'link' ? source.url : source?.url || tab.url;
   const isYT = key.startsWith('yt:');
   const entry = {
-    key, url: tab.url, title: tab.title, phase: 'working',
+    key, url, title: source?.title || (source ? '' : tab.title), phase: 'working', source,
+    length: length || settings.summaryLength,
     markdown: '', notice: '', error: '', errorHelp: '', meta: null,
     log: [], startedAt: Date.now(), stage: null,
     controller: new AbortController(),
   };
   entries.set(key, entry);
   const signal = entry.controller.signal;
-  if (key === view.key) stopReading();
-  const heartbeat = startHeartbeat(key, tabId);
+  if (key === view.key) player.stop();
+  const heartbeat = startHeartbeat(key, tabId, { source, length });
 
   try {
-    if (!canRead(tab.url)) throw new UserError("Extensions can't read this page.");
+    if (!source && !canRead(tab.url)) throw new UserError("Extensions can't read this page.");
 
     if (resumed) log(entry, 'The previous run was interrupted (the panel was closed or unloaded), so it was restarted');
 
-    // 1. Read the page
-    stage(entry, isYT ? 'Getting the transcript' : 'Reading the page');
+    // 1. Read the page (or the selection, or the linked page)
+    stage(entry, source?.type === 'selection' ? 'Reading the selection' : isYT ? 'Getting the transcript' : 'Reading the page');
     let page;
-    try {
-      const [res] = await withTimeout(
-        chrome.scripting.executeScript({ target: { tabId }, func: isYT ? extractYouTubePage : extractArticlePage }),
-        45000, 'Reading the page took more than 45s and was stopped. Try reloading the page.');
-      page = res?.result;
-    } catch (e) {
-      if (e instanceof UserError) throw e;
-      throw new UserError(`Couldn't read this page: ${e.message}`);
+    if (source?.type === 'selection') {
+      page = { kind: 'article', url, title: entry.title || 'Selected text', site: '', mainText: source.text, commentsText: '' };
+    } else if (source?.type === 'link') {
+      page = await readLink(source.url, isYT);
+    } else {
+      page = await readTab(tab, isYT);
     }
     if (!page) throw new UserError("Couldn't read this page (the page returned nothing).");
     if (page.error) throw new UserError(page.error);
     entry.title = page.title || entry.title;
+    entry.kind = page.kind;
 
-    if (isYT) {
+    if (page.kind === 'pdf') {
+      log(entry, `PDF: "${page.title}", ${page.pages || '?'} pages, ${(page.pdfBase64.length * 0.75 / 1048576).toFixed(1)} MB`);
+    } else if (isYT) {
       const words = page.transcript ? countWords(page.transcript.replace(/\[\d+(?::\d+)+\]/g, '')) : 0;
       log(entry, `Video: "${page.title}" by ${page.channel || '?'}, ${fmtSecs((page.durationSec || 0) * 1000)}`);
       log(entry, page.transcript
@@ -352,13 +421,15 @@ async function summarize(tabId, { force = false, resumed = false } = {}) {
     if (page.notes?.length) log(entry, `Extraction notes: ${page.notes.join('; ')}`);
 
     // 2. Build the request
-    const req = buildRequest(page, { style: settings.summaryStyle, includeComments: settings.includeComments });
-    if (!req) throw new UserError('Found almost no readable text on this page.');
+    const req = buildRequest(page, { style: settings.summaryStyle, includeComments: settings.includeComments, length: entry.length });
+    if (!req) {
+      const err = new UserError('Found almost no readable text on this page.');
+      if (!source) err.help = 'If you can see the text, select it, right-click it, and choose "Summarize selection".';
+      throw err;
+    }
     log(entry, `Instructions: ${settings.summaryStyle ? `custom (${countWords(settings.summaryStyle)} words)` : 'default'}` +
-      ` · comments: ${settings.includeComments ? 'on' : 'off'}`);
-    req.approxTokens = Math.round(
-      (req.system.length + req.parts.reduce((n, p) => n + (p.text?.length || 0), 0)) / 4) +
-      (req.usesVideo ? Math.round((page.durationSec || 0) * 100) : 0);
+      ` · comments: ${settings.includeComments ? 'on' : 'off'} · length: ${req.length}`);
+    if (req.isPdf) log(entry, 'Sending the PDF itself to Gemini');
     if (req.usesVideo && page.durationSec > 45 * 60) {
       throw new UserError(
         "This video has no transcript (often the case for music or no-speech videos), and it's too long " +
@@ -385,11 +456,11 @@ async function summarize(tabId, { force = false, resumed = false } = {}) {
       result = await raceModels({
         order: order.map((o) => o.id),
         signal,
-        backupAfter: (model) => backupAfterMs(stats, model, { slowRequest: req.usesVideo }),
+        backupAfter: (model) => backupAfterMs(stats, model, { slowRequest: req.slow }),
         isFatal: (e) => !(e instanceof GeminiError) || !e.retryable,
         run: (model, sig, emit) => generate({
           apiKey: settings.apiKey, model, req, signal: sig,
-          timeouts: req.usesVideo ? VIDEO_TIMEOUTS : TIMEOUTS,
+          timeouts: req.slow ? VIDEO_TIMEOUTS : TIMEOUTS,
           onText: emit,
           onLog: (msg) => log(entry, `${model}: ${msg}`),
         }),
@@ -455,10 +526,12 @@ async function summarize(tabId, { force = false, resumed = false } = {}) {
     entry.meta = {
       model: usedModel,
       sourceWords: req.sourceWords,
-      usesVideo: req.usesVideo,
+      usesVideo: req.usesVideo || req.isPdf, // the source length is an estimate
+      length: req.length,
       summaryWords: (entry.markdown.match(/\S+/g) || []).length,
       seconds: Math.round((Date.now() - entry.startedAt) / 1000),
-      source: isYT ? (page.transcriptSource ? `from ${page.transcriptSource}` : 'from video') : '',
+      source: page.kind === 'pdf' ? `PDF, ${page.pages || '?'} pages`
+        : isYT ? (page.transcriptSource ? `from ${page.transcriptSource}` : 'from video') : '',
     };
     log(entry, `✓ Done with ${usedModel}: ${entry.meta.summaryWords} words`);
     await saveToCache(entry);
@@ -483,6 +556,56 @@ async function summarize(tabId, { force = false, resumed = false } = {}) {
   }
 }
 
+// Reads the tab's page. PDFs are downloaded and sent to Gemini as they are.
+async function readTab(tab, isYT) {
+  if (!isYT && looksLikePdfUrl(tab.url)) {
+    const pdf = await readPdfOrExplain(tab.url);
+    if (pdf) return pdf;
+  }
+  try {
+    const [res] = await withTimeout(
+      chrome.scripting.executeScript({ target: { tabId: tab.id }, func: isYT ? extractYouTubePage : extractArticlePage }),
+      45000, 'Reading the page took more than 45s and was stopped. Try reloading the page.');
+    return res?.result;
+  } catch (e) {
+    if (e instanceof UserError) throw e;
+    // The browser's PDF viewer can't be scripted: if this is a PDF without ".pdf" in its address, read the file.
+    const pdf = isYT ? null : await readPdfOrExplain(tab.url).catch(() => null);
+    if (pdf) return pdf;
+    throw new UserError(`Couldn't read this page: ${e.message}`);
+  }
+}
+
+async function readPdfOrExplain(url) {
+  try {
+    return await readPdf(url, { credentials: 'include' });
+  } catch (e) {
+    throw new UserError(e instanceof PdfError ? e.message : `Couldn't download the PDF: ${e.message}`);
+  }
+}
+
+// Reads a linked page without leaving this one: PDFs are downloaded; other pages load in a background tab.
+async function readLink(url, isYT) {
+  if (!isYT && looksLikePdfUrl(url)) {
+    const pdf = await readPdfOrExplain(url);
+    if (pdf) return pdf;
+  }
+  const tab = await chrome.tabs.create({ url, active: false });
+  try {
+    await withTimeout(new Promise((resolve) => {
+      const check = (id, info) => {
+        if (id === tab.id && info.status === 'complete') { chrome.tabs.onUpdated.removeListener(check); resolve(); }
+      };
+      chrome.tabs.onUpdated.addListener(check);
+    }), 30000, 'The linked page took more than 30s to load.');
+    await new Promise((r) => setTimeout(r, 800)); // let pages that build their content with JavaScript finish
+    const loaded = await chrome.tabs.get(tab.id);
+    return await readTab(loaded, isYT);
+  } finally {
+    chrome.tabs.remove(tab.id).catch(() => {});
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* Interrupted summaries                                                */
 /* If the browser unloads a hidden panel mid-summary, the panel restarts the job when it comes back.  */
@@ -491,8 +614,8 @@ async function summarize(tabId, { force = false, resumed = false } = {}) {
 // One storage key per job, so panels running in parallel never overwrite each other.
 const jobKey = (key) => `job:${key}`;
 
-function startHeartbeat(key, tabId) {
-  const beat = () => chrome.storage.session.set({ [jobKey(key)]: { tabId, beat: Date.now() } });
+function startHeartbeat(key, tabId, extra = {}) {
+  const beat = () => chrome.storage.session.set({ [jobKey(key)]: { tabId, beat: Date.now(), ...extra } });
   beat();
   const timer = setInterval(beat, 2000);
   return {
@@ -503,7 +626,7 @@ function startHeartbeat(key, tabId) {
 async function resumeInterrupted() {
   const job = (await chrome.storage.session.get(jobKey(view.key)))[jobKey(view.key)];
   if (!job || entries.get(view.key)?.phase === 'working' || Date.now() - job.beat < 6000) return false;
-  await summarize(view.tabId, { force: true, resumed: true });
+  await summarize(view.tabId, { force: true, resumed: true, source: job.source || null, length: job.length || null });
   return true;
 }
 
@@ -578,11 +701,18 @@ async function syncToActiveTab() {
     [tab] = await chrome.tabs.query({ active: true, windowId: myWindowId });
   }
   if (!tab) return null;
-  const newKey = keyFor(tab.url || '');
-  if (reader && readerKey !== newKey) stopReading(); // the page changed under the reader
+  // A selection, link or Recent summary stays on screen until you go to another page or tab.
+  if (pinned && (pinned.tabId !== tab.id || pinned.url !== (tab.url || ''))) pinned = null;
+  const newKey = pinned ? pinned.key : keyFor(tab.url || '');
+  if (player.active && player.key !== newKey) player.stop(); // the page changed under the reader
   view = { tabId: tab.id, url: tab.url || '', key: newKey, title: tab.title || '' };
   scheduleRender();
   return tab;
+}
+
+function showPinned(tab, key, source) {
+  pinned = { tabId: tab.id, url: tab.url || '', key, source };
+  syncToActiveTab();
 }
 
 async function handleRequest(req) {
@@ -590,8 +720,16 @@ async function handleRequest(req) {
   if (fixedTabId ? req.tabId !== fixedTabId : req.windowId !== myWindowId) return;
   lastRequestTs = req.ts;
   settingsOpen = false;
+  let source = req.source || null;
+  if (source?.type === 'selection') {
+    // The right-click menu gets the selection without line breaks: read it from the page when possible.
+    try {
+      const [res] = await chrome.scripting.executeScript({ target: { tabId: req.tabId }, func: () => String(getSelection()) });
+      if (res?.result && res.result.trim().length >= source.text.trim().length * 0.8) source = { ...source, text: res.result.trim() };
+    } catch { /* the menu's copy is fine */ }
+  }
   await syncToActiveTab();
-  await summarize(req.tabId); // shows the cached summary if there is one
+  await summarize(req.tabId, { source }); // shows the saved summary if there is one
 }
 
 /* ------------------------------------------------------------------ */
@@ -607,6 +745,7 @@ function formValues() {
     apiKey: $('api-key').value.trim(),
     model: $('model').value || 'auto',
     includeComments: $('include-comments').checked,
+    summaryLength: $('summary-length').value,
     summaryStyle: $('summary-style').value.trim(),
     readSource: $('read-source').value,
     readVoice: $('read-voice').value,
@@ -641,6 +780,7 @@ async function openSettings() {
   const s = await getSettings();
   $('api-key').value = s.apiKey;
   $('include-comments').checked = s.includeComments;
+  $('summary-length').value = s.summaryLength;
   $('summary-style').value = s.summaryStyle || DEFAULT_STYLE;
   setSettingsMsg('', '');
   savedForm = null;
@@ -671,8 +811,55 @@ function leaveSettings() {
 /* Read aloud                                                           */
 /* ------------------------------------------------------------------ */
 
-let reader = null;        // the active GeminiReader / BrowserReader, if any
-let readerKey = null;     // which summary it is reading
+/* ------------------------------------------------------------------ */
+/* Update check: once a day, compare with the version on GitHub          */
+/* ------------------------------------------------------------------ */
+
+const REPO = 'MartinaPepiciello/SummarizeThis';
+const newer = (a, b) => {
+  const pa = a.split('.').map(Number), pb = b.split('.').map(Number);
+  for (let i = 0; i < 3; i++) if ((pa[i] || 0) !== (pb[i] || 0)) return (pa[i] || 0) > (pb[i] || 0);
+  return false;
+};
+async function latestVersion() {
+  const { updateCheck } = await chrome.storage.local.get('updateCheck');
+  if (updateCheck && Date.now() - updateCheck.ts < 24 * 3600e3) return updateCheck.latest;
+  let latest = updateCheck?.latest || null;
+  try {
+    const res = await fetch(`https://raw.githubusercontent.com/${REPO}/main/manifest.json`, { cache: 'no-store' });
+    if (res.ok) latest = (await res.json()).version || latest;
+  } catch { /* offline: try again tomorrow */ }
+  await chrome.storage.local.set({ updateCheck: { ts: Date.now(), latest } });
+  return latest;
+}
+let latestPromise = null;
+async function updateNotice() {
+  latestPromise ||= latestVersion();
+  const latest = await latestPromise;
+  if (!latest || !newer(latest, VERSION)) return null;
+  const p = document.createElement('p');
+  p.className = 'update-note';
+  p.innerHTML = `Version ${latest} is available (you have ${VERSION}).
+    <a href="https://github.com/${REPO}#updating" target="_blank" rel="noopener">How to update</a>`;
+  return p;
+}
+
+// The player (lib/player.js) reads the summary shown in this panel.
+const player = new Player($('reader'), {
+  settings: async () => {
+    const [{ apiKey }, v] = await Promise.all([getSettings(), getVoiceSettings()]);
+    return { apiKey, source: v.readSource, voice: v.readVoice, browserVoice: v.readBrowserVoice };
+  },
+  ttsModels: async (apiKey) => {
+    const { ttsModels } = await chrome.storage.local.get('ttsModels');
+    if (ttsModels?.forKey === apiKey.slice(-6) && Date.now() - ttsModels.ts < 24 * 3600e3) return ttsModels.list;
+    const list = rankTtsModels(await listModels(apiKey));
+    await chrome.storage.local.set({ ttsModels: { ts: Date.now(), forKey: apiKey.slice(-6), list } });
+    return list;
+  },
+  onSpeed: (speed) => chrome.storage.local.set({ readSpeed: speed }),
+  artwork: chrome.runtime.getURL('icons/icon128.png'),
+});
 
 async function getVoiceSettings() {
   const { readSource = 'gemini', readVoice = 'Kore', readBrowserVoice = '', readSpeed = 1 } =
@@ -706,93 +893,12 @@ function toggleVoiceOpts() {
   $('read-browser-opts').hidden = gemini;
 }
 
-function setReadUI({ label, active, stopVisible, status }) {
-  $('btn-read-label').textContent = label;
-  $('btn-read').classList.toggle('active', !!active);
-  $('btn-read-stop').hidden = !stopVisible;
-  $('read-status').textContent = status || '';
-}
-
-function stopReading() {
-  reader?.stop();
-  reader = null;
-  readerKey = null;
-  setReadUI({ label: 'Read aloud', active: false, stopVisible: false, status: '' });
-  scheduleRender();
-}
-
-async function startReading() {
-  const entry = entries.get(view.key);
-  if (!entry?.markdown) return;
-  const chunks = speechChunks(entry.markdown);
-  if (!chunks.length) return;
-  const v = await getVoiceSettings();
-  const speed = Number($('read-speed').value) || 1;
-  readerKey = view.key;
-
-  const onState = (s) => {
-    if (reader !== thisReader) return; // an old reader that was replaced
-    const part = s.total > 1 && s.index != null ? ` (part ${s.index + 1} of ${s.total})` : '';
-    if (s.status === 'preparing') {
-      setReadUI({ label: 'Preparing…', active: true, stopVisible: true, status: `Making audio with ${s.model}${part}…` });
-    } else if (s.status === 'playing') {
-      setReadUI({ label: 'Pause', active: true, stopVisible: true, status: `Reading with ${s.model || 'voice'}${part}` });
-    } else if (s.status === 'paused') {
-      setReadUI({ label: 'Resume', active: false, stopVisible: true, status: 'Paused' });
-    } else if (s.status === 'done') {
-      stopReading();
-    } else if (s.status === 'error') {
-      if (thisReader instanceof GeminiReader) {
-        // Natural voices failed: carry on from the same part with the browser's voice.
-        const from = s.index || 0;
-        thisReader = reader = new BrowserReader({ voiceName: v.readBrowserVoice, speed, onState });
-        reader.start(chunks.slice(from));
-        $('read-status').textContent = `Natural voice unavailable (${s.message}). Using the browser voice instead.`;
-      } else {
-        setReadUI({ label: 'Read aloud', active: false, stopVisible: false, status: s.message });
-        reader = null;
-      }
-    }
-  };
-
-  let thisReader;
-  if (v.readSource === 'gemini') {
-    const { apiKey } = await getSettings();
-    let models = [];
-    try {
-      const { ttsModels } = await chrome.storage.local.get('ttsModels');
-      models = ttsModels?.forKey === apiKey.slice(-6) && Date.now() - ttsModels.ts < 24 * 3600e3 ? ttsModels.list : null;
-      if (!models) {
-        models = rankTtsModels(await listModels(apiKey));
-        await chrome.storage.local.set({ ttsModels: { ts: Date.now(), forKey: apiKey.slice(-6), list: models } });
-      }
-    } catch { models = []; }
-    thisReader = reader = models.length
-      ? new GeminiReader({ apiKey, models, voice: v.readVoice, speed, onState })
-      : new BrowserReader({ voiceName: v.readBrowserVoice, speed, onState });
-  } else {
-    thisReader = reader = new BrowserReader({ voiceName: v.readBrowserVoice, speed, onState });
-  }
-  reader.start(chunks);
-}
-
-function toggleReading() {
-  if (!reader || readerKey !== view.key) {
-    stopReading();
-    startReading();
-  } else if (reader.paused) {
-    reader.resume();
-  } else {
-    reader.pause();
-  }
-}
-
 /* ------------------------------------------------------------------ */
 /* Closing this tab's panel                                             */
 /* ------------------------------------------------------------------ */
 
 async function closePanel() {
-  stopReading();
+  player.stop();
   if (fixedTabId && chrome.sidePanel) {
     try {
       if (chrome.sidePanel.close) await chrome.sidePanel.close({ tabId: fixedTabId });
@@ -859,6 +965,7 @@ async function saveSettings() {
     apiKey: v.apiKey,
     model: v.model,
     includeComments: v.includeComments,
+    summaryLength: v.summaryLength,
     summaryStyle: style,
     readSource: v.readSource,
     readVoice: v.readVoice,
@@ -873,7 +980,7 @@ async function saveSettings() {
   savedForm = formValues();
   updateSettingsState();
 
-  const summaryChanged = v.includeComments !== before.includeComments ||
+  const summaryChanged = v.includeComments !== before.includeComments || v.summaryLength !== before.summaryLength ||
     (style || DEFAULT_STYLE.trim()) !== (before.summaryStyle || DEFAULT_STYLE.trim());
   setSettingsMsg(
     !v.apiKey ? 'Saved. Add an API key to start summarizing.'
@@ -894,15 +1001,19 @@ async function copyWithFeedback(button, text, label) {
   setTimeout(() => { button.textContent = label || old; }, 1200);
 }
 
-$('btn-run').onclick = () => { if (leaveSettings()) summarize(view.tabId, { force: true }); };
-$('btn-close').onclick = closePanel;
-$('btn-read').onclick = toggleReading;
-$('btn-read-stop').onclick = stopReading;
-$('read-speed').onchange = () => {
-  const speed = Number($('read-speed').value);
-  reader?.setSpeed(speed);
-  chrome.storage.local.set({ readSpeed: speed });
+// ↻ summarizes again whatever is shown: this page, or the selection or link on screen.
+const shownSource = () => entries.get(view.key)?.source || pinned?.source || null;
+$('btn-run').onclick = () => { if (leaveSettings()) summarize(view.tabId, { force: true, source: shownSource() }); };
+$('btn-length').onclick = () => {
+  const entry = entries.get(view.key);
+  if (entry) summarize(view.tabId, { force: true, source: shownSource(), length: entry.length === 'brief' ? 'detailed' : 'brief' });
 };
+$('btn-unpin').onclick = () => { pinned = null; syncToActiveTab(); };
+$('btn-open-pinned').onclick = () => {
+  const entry = entries.get(view.key);
+  if (entry?.url) chrome.tabs.update(view.tabId, { url: entry.url });
+};
+$('btn-close').onclick = closePanel;
 $('read-source').onchange = toggleVoiceOpts;
 $('btn-settings').onclick = () => (settingsOpen ? leaveSettings() : openSettings());
 $('btn-cancel-settings').onclick = leaveSettings;
@@ -928,11 +1039,11 @@ $('btn-stop').onclick = () => entries.get(view.key)?.controller?.abort();
 $('btn-copy').onclick = async () => {
   const entry = entries.get(view.key);
   if (!entry?.markdown) return;
-  await navigator.clipboard.writeText(`# ${entry.title}\n${entry.url}\n\n${entry.markdown}`);
+  await copySummary(entry);
   const btn = $('btn-copy');
   btn.title = 'Copied!';
   btn.style.color = 'var(--accent)';
-  setTimeout(() => { btn.title = 'Copy summary (Markdown)'; btn.style.color = ''; }, 1200);
+  setTimeout(() => { btn.title = 'Copy summary'; btn.style.color = ''; }, 1200);
 };
 
 // Clicking a [12:34] timestamp jumps the video there.
@@ -940,8 +1051,13 @@ $('summary').addEventListener('click', (e) => {
   const a = e.target.closest('a.ts');
   if (!a) return;
   e.preventDefault();
-  chrome.scripting.executeScript({ target: { tabId: view.tabId }, func: seekVideoPage, args: [Number(a.dataset.t)] })
-    .catch(() => {});
+  const t = Number(a.dataset.t);
+  if (pinned) {
+    const id = view.key.startsWith('yt:') ? view.key.slice(3) : null;
+    if (id) chrome.tabs.create({ url: `https://www.youtube.com/watch?v=${id}&t=${t}s` });
+    return;
+  }
+  chrome.scripting.executeScript({ target: { tabId: view.tabId }, func: seekVideoPage, args: [t] }).catch(() => {});
 });
 
 chrome.tabs.onActivated.addListener(({ windowId }) => {
@@ -958,8 +1074,7 @@ chrome.storage.session.onChanged.addListener((changes) => {
   myWindowId = (await chrome.windows.getCurrent()).id;
   await loadCache();
   await syncToActiveTab();
-  $('read-speed').value = String((await getVoiceSettings()).readSpeed);
-  if ($('read-speed').selectedIndex < 0) $('read-speed').value = '1';
+  player.setSpeed((await getVoiceSettings()).readSpeed);
   const { request } = await chrome.storage.session.get('request');
   const handled = request && request.tabId === view.tabId && Date.now() - request.ts < 15000;
   if (handled) await handleRequest(request);
