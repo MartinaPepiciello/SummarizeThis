@@ -83,7 +83,7 @@ straight away. If you pick a specific model instead, it's still backed up the sa
 
 The `web/` folder is the same app for phones: paste or **share** a link (or some text) into it and get the same
 summaries, with your instructions, Automatic model choice, PDFs, Brief/Detailed, read aloud (with lock-screen
-controls) and a history of recent summaries. The Back button moves between screens, and a summary that was cut off
+controls; the natural voices keep playing with the screen off) and a history of recent summaries. The Back button moves between screens, and a summary that was cut off
 while the app was in the background starts again when you come back. The phone
 calls Gemini with your key, and a small Cloudflare worker reads pages and YouTube transcripts for it (phones can't
 read other websites directly). The worker only answers requests that carry a working Gemini key, which it checks

@@ -505,6 +505,7 @@ const player = new Player($('reader'), {
   speed: getSettings().readSpeed,
   onSpeed: (speed) => store.set('readSpeed', speed),
   artwork: new URL('icons/icon192.png', location.href).href,
+  keepScreenOn: true,
 });
 
 /* ------------------------------------------------------------------ */

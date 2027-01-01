@@ -1,5 +1,5 @@
 // Keeps the app opening when you're offline. Always tries the network first, so updates show up right away.
-const VERSION = '0.6.0-1797676774041';
+const VERSION = '0.6.1-1798803754887';
 const CACHE = `summarize-this-${VERSION}`;
 
 self.addEventListener('install', () => self.skipWaiting());
